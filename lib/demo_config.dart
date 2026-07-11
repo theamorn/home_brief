@@ -1,0 +1,29 @@
+/// All personal / device-specific values live here, injected at build time
+/// via --dart-define so nothing private is committed:
+///
+///   fvm flutter run --release \
+///     --dart-define=ALERT_PHONE=0812345678 \
+///     --dart-define=ALERT_EMAIL=you@example.com \
+///     --dart-define=GEMMA_MODEL_PATH=/data/local/tmp/gemma-4-e2b.litertlm
+///
+/// (See run_demo.example.sh — copy it to run_demo.sh, fill in your values;
+/// run_demo.sh is gitignored.) Empty phone/email still open the composers,
+/// just without a recipient prefilled.
+class DemoConfig {
+  DemoConfig._();
+
+  /// Where the watch alerts send the SMS (monitoring mode).
+  static const String alertPhone =
+      String.fromEnvironment('ALERT_PHONE', defaultValue: '');
+
+  /// Where the forgot-item report email goes (forgot item mode).
+  static const String alertEmail =
+      String.fromEnvironment('ALERT_EMAIL', defaultValue: '');
+
+  /// On-device path of the Gemma .litertlm bundle (push it with
+  /// `adb push gemma-4-e2b.litertlm /data/local/tmp/`). Editable in-app too.
+  static const String gemmaModelPath = String.fromEnvironment(
+    'GEMMA_MODEL_PATH',
+    defaultValue: '/data/local/tmp/gemma-4-e2b.litertlm',
+  );
+}
