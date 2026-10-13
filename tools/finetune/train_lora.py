@@ -86,10 +86,18 @@ def train_and_merge(
 ) -> None:
     from datasets import load_dataset  # type: ignore
     from peft import LoraConfig, get_peft_model  # type: ignore
+    import peft.import_utils  # type: ignore
+    import peft.tuners.lora.torchao  # type: ignore
     import torch  # type: ignore
     import torch.nn as nn  # type: ignore
     from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore
     from trl import SFTConfig, SFTTrainer  # type: ignore
+
+    # Google Colab pre-installs torchao==0.10.0, which causes peft>=0.19.0's
+    # dispatch_torchao() to raise ImportError instead of returning False.
+    # We train in native bf16/fp16 (not torchao), so disable the torchao probe.
+    peft.import_utils.is_torchao_available = lambda: False
+    peft.tuners.lora.torchao.is_torchao_available = lambda: False
 
     dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float16
     tokenizer = AutoTokenizer.from_pretrained(base_model)
@@ -146,43 +154,56 @@ def train_and_merge(
     dataset = raw_dataset.map(_to_text, remove_columns=remove_cols)
 
     def gemma4_data_collator(features: list[dict[str, Any]]) -> dict[str, Any]:
-        pad_inputs = []
-        for f in features:
-            ids = f["input_ids"]
-            mask = f.get("attention_mask", [1] * len(ids))
-            pad_inputs.append({"input_ids": ids, "attention_mask": mask})
-
-        batch = tokenizer.pad(
-            pad_inputs,
-            padding=True,
-            return_tensors="pt",
+        pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+        id_tensors = [
+            f["input_ids"].detach().clone().long()
+            if isinstance(f["input_ids"], torch.Tensor)
+            else torch.tensor(f["input_ids"], dtype=torch.long)
+            for f in features
+        ]
+        input_ids = torch.nn.utils.rnn.pad_sequence(
+            id_tensors, batch_first=True, padding_value=pad_id
         )
-        labels = batch["input_ids"].clone()
-        labels[batch["attention_mask"] == 0] = -100
-        batch["labels"] = labels
+        attention_mask = torch.nn.utils.rnn.pad_sequence(
+            [torch.ones_like(t) for t in id_tensors],
+            batch_first=True,
+            padding_value=0,
+        )
+        labels = input_ids.clone()
+        labels[attention_mask == 0] = -100
+        batch: dict[str, Any] = {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "labels": labels,
+        }
 
         # Gemma 3 / Gemma 4 multimodal causal LM forward pass requires
         # token_type_ids / mm_token_type_ids during training even on text-only data.
-        if "token_type_ids" in forward_params and "token_type_ids" not in batch:
-            batch["token_type_ids"] = torch.zeros_like(batch["input_ids"])
-        if "mm_token_type_ids" in forward_params and "mm_token_type_ids" not in batch:
-            batch["mm_token_type_ids"] = torch.zeros_like(batch["input_ids"])
+        if "token_type_ids" in forward_params:
+            batch["token_type_ids"] = torch.zeros_like(input_ids)
+        if "mm_token_type_ids" in forward_params:
+            batch["mm_token_type_ids"] = torch.zeros_like(input_ids)
         return batch
+
+    use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+    use_fp16 = torch.cuda.is_available() and not use_bf16
 
     sft_sig = inspect.signature(SFTConfig.__init__).parameters
     sft_kwargs: dict[str, Any] = {
         "output_dir": str(output_merged_dir.parent / "lora_checkpoints"),
         "num_train_epochs": epochs,
-        "per_device_train_batch_size": 4,
-        "gradient_accumulation_steps": 4,
+        "per_device_train_batch_size": 2,
+        "per_device_eval_batch_size": 2,
+        "gradient_accumulation_steps": 8,
         "learning_rate": learning_rate,
         "lr_scheduler_type": "cosine",
-        "warmup_ratio": 0.05,
+        "warmup_steps": 5,
         "logging_steps": 10,
         "eval_strategy": "epoch",
         "save_strategy": "no",
-        "bf16": torch.cuda.is_available(),
-        "fp16": not torch.cuda.is_available(),
+        "report_to": "none",
+        "bf16": use_bf16,
+        "fp16": use_fp16,
         "seed": 42,
     }
     if "max_length" in sft_sig:
