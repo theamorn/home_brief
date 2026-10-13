@@ -89,6 +89,96 @@ def __getattr__(name):
     print("[export_litertlm] Created missing image_gen stub at", core_dir)
 PYEOF
 
+# Create a 32 GB file-backed mmap pool (/content/mmap_swap.bin) and register a
+# sitecustomize.py hook so CPU nn.Parameters live in evictable page-cache (MAP_SHARED)
+# instead of un-swappable anonymous RAM on 12.7 GB Colab Free tier VMs.
+MMAP_HOOK_DIR="/tmp/litert_mmap_hook"
+mkdir -p "$MMAP_HOOK_DIR"
+cat << 'PYEOF' > "$MMAP_HOOK_DIR/sitecustomize.py"
+import os
+from pathlib import Path
+
+if os.environ.get("LITERT_USE_MMAP_SWAP") == "1":
+    try:
+        import torch
+        import torch.nn as nn
+
+        swap_path = Path(os.environ.get("LITERT_MMAP_FILE", "/tmp/litert_mmap_swap.bin"))
+        swap_path.parent.mkdir(parents=True, exist_ok=True)
+        cap_bytes = int(os.environ.get("LITERT_MMAP_GB", "32")) * (1024 ** 3)
+        with open(swap_path, "wb") as f:
+            f.truncate(cap_bytes)
+
+        _pool = torch.from_file(str(swap_path), shared=True, size=cap_bytes, dtype=torch.uint8)
+        _offset = 0
+        _mmap_ptrs = set()
+
+        def _move_to_mmap(t: torch.Tensor) -> torch.Tensor:
+            global _offset
+            if (
+                not isinstance(t, torch.Tensor)
+                or t.is_meta
+                or t.device.type != "cpu"
+                or t.numel() < 16384
+                or t.data_ptr() in _mmap_ptrs
+            ):
+                return t
+            nbytes = t.numel() * t.element_size()
+            _offset = (_offset + 63) & ~63
+            if _offset + nbytes > cap_bytes:
+                return t
+            sl = _pool[_offset : _offset + nbytes]
+            _offset += nbytes
+            view = sl.view(t.dtype).reshape(t.shape)
+            view.copy_(t.detach())
+            _mmap_ptrs.add(view.data_ptr())
+            return view
+
+        _orig_param_new = nn.Parameter.__new__
+
+        def _mmap_param_new(cls, data=None, requires_grad=True):
+            if isinstance(data, torch.Tensor):
+                data = _move_to_mmap(data)
+            return _orig_param_new(cls, data, requires_grad)
+
+        nn.Parameter.__new__ = staticmethod(_mmap_param_new)
+
+        _orig_setattr = nn.Module.__setattr__
+
+        def _mmap_setattr(self, name, value):
+            if isinstance(value, nn.Parameter):
+                value.data = _move_to_mmap(value.data)
+            _orig_setattr(self, name, value)
+
+        nn.Module.__setattr__ = _mmap_setattr
+
+        _orig_reg_buf = nn.Module.register_buffer
+
+        def _mmap_reg_buf(self, name, tensor, persistent=True):
+            if isinstance(tensor, torch.Tensor):
+                tensor = _move_to_mmap(tensor)
+            return _orig_reg_buf(self, name, tensor, persistent=persistent)
+
+        nn.Module.register_buffer = _mmap_reg_buf
+
+        _orig_apply = nn.Module._apply
+
+        def _mmap_apply(self, fn, recurse=True):
+            res = _orig_apply(self, fn, recurse=recurse)
+            for k, p in list(self._parameters.items()):
+                if p is not None:
+                    p.data = _move_to_mmap(p.data)
+            for k, b in list(self._buffers.items()):
+                if b is not None:
+                    self._buffers[k] = _move_to_mmap(b)
+            return res
+
+        nn.Module._apply = _mmap_apply
+        print(f"[mmap_swap] Active: {cap_bytes // (1024**3)} GB file-backed tensor pool at {swap_path}")
+    except Exception as exc:
+        print(f"[mmap_swap] Warning: {exc}")
+PYEOF
+
 HELP_TEXT="$(litert-torch export_hf --help 2>&1 || true)"
 
 RUN_FLAGS="
@@ -106,6 +196,9 @@ if printf "%s" "$HELP_TEXT" | grep -q -- "--bundle_litert_lm"; then
   RUN_FLAGS="$RUN_FLAGS --bundle_litert_lm"
 fi
 
+export PYTHONPATH="$MMAP_HOOK_DIR:${PYTHONPATH:-}"
+export LITERT_USE_MMAP_SWAP="${LITERT_USE_MMAP_SWAP:-1}"
+
 if printf "%s" "$HELP_TEXT" | grep -q -- "--model"; then
   # shellcheck disable=SC2086
   litert-torch export_hf \
@@ -118,6 +211,8 @@ else
     --output_dir="$OUT_DIR" \
     $RUN_FLAGS
 fi
+
+rm -f "${LITERT_MMAP_FILE:-/tmp/litert_mmap_swap.bin}"
 
 BUNDLE="$(find "$OUT_DIR" -name '*.litertlm' | head -n 1)"
 if [ -n "$BUNDLE" ]; then
