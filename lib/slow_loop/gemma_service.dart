@@ -4,6 +4,155 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_gemma/flutter_gemma.dart';
 
+import 'demo_script.dart';
+
+/// Controls whether Gemma receives the verbose stock instructions (~1,000
+/// tokens including full tool schemas) or the compact ~40-token prompt contract
+/// that the LoRA-tuned model was trained on.
+enum PromptMode { full, short }
+
+/// Approximate token split separating static instruction/tool framing from the
+/// dynamic JSON event payload (`~4 chars/token` heuristic for SentencePiece).
+class PromptTokenSplit {
+  final int framingTokens;
+  final int payloadTokens;
+  const PromptTokenSplit({
+    required this.framingTokens,
+    required this.payloadTokens,
+  });
+
+  int get totalTokens => framingTokens + payloadTokens;
+}
+
+PromptTokenSplit estimateTokenSplit(String framing, String payload) {
+  int tok(String s) => s.isEmpty ? 0 : (s.length / 4).ceil();
+  return PromptTokenSplit(
+    framingTokens: tok(framing),
+    payloadTokens: tok(payload),
+  );
+}
+
+/// Summary statistics across a narrator harness run, excluding turn 0 warm-up
+/// prefill when [skipWarmup] is true so KV-cached steady-state latency is clean.
+class LatencySummary {
+  final Duration p50Ttft;
+  final Duration p90Ttft;
+  final Duration p50ToJson;
+  final Duration p90ToJson;
+  final Duration p50Total;
+  final Duration p90Total;
+  final double jsonValidRate;
+
+  const LatencySummary({
+    required this.p50Ttft,
+    required this.p90Ttft,
+    required this.p50ToJson,
+    required this.p90ToJson,
+    required this.p50Total,
+    required this.p90Total,
+    required this.jsonValidRate,
+  });
+}
+
+LatencySummary computeLatencySummary(
+  List<TurnResult> turns, {
+  bool skipWarmup = true,
+}) {
+  final effective = (skipWarmup && turns.length > 1) ? turns.sublist(1) : turns;
+  if (effective.isEmpty) {
+    return const LatencySummary(
+      p50Ttft: Duration.zero,
+      p90Ttft: Duration.zero,
+      p50ToJson: Duration.zero,
+      p90ToJson: Duration.zero,
+      p50Total: Duration.zero,
+      p90Total: Duration.zero,
+      jsonValidRate: 0,
+    );
+  }
+
+  Duration pct(List<Duration> values, double q) {
+    if (values.isEmpty) return Duration.zero;
+    final sorted = List<Duration>.of(values)..sort();
+    final idx = ((sorted.length - 1) * q).round().clamp(0, sorted.length - 1);
+    return sorted[idx];
+  }
+
+  final ttfts = [
+    for (final t in effective)
+      if (t.ttft != null) t.ttft!,
+  ];
+  final toJsons = [
+    for (final t in effective)
+      if (t.toJson != null) t.toJson! else t.total,
+  ];
+  final totals = [for (final t in effective) t.total];
+  final validCount = effective.where((t) => t.jsonOk).length;
+
+  return LatencySummary(
+    p50Ttft: pct(ttfts, 0.50),
+    p90Ttft: pct(ttfts, 0.90),
+    p50ToJson: pct(toJsons, 0.50),
+    p90ToJson: pct(toJsons, 0.90),
+    p50Total: pct(totals, 0.50),
+    p90Total: pct(totals, 0.90),
+    jsonValidRate: validCount / effective.length,
+  );
+}
+
+/// Outcome of a unified watch check (`ToolChoice.auto` over both `send_sms`
+/// and `send_email`, where benign activity returns `toolName == 'none'`).
+class WatchAlertOutcome {
+  final String toolName; // 'send_sms' | 'send_email' | 'none'
+  final String? smsMessage;
+  final ({String subject, String body})? email;
+  final Duration? ttft;
+  final Duration total;
+  final bool declined;
+  final bool fallbackFired;
+
+  const WatchAlertOutcome({
+    required this.toolName,
+    required this.total,
+    this.smsMessage,
+    this.email,
+    this.ttft,
+    this.declined = false,
+    this.fallbackFired = false,
+  });
+}
+
+/// Result for one [AlertEvalFixture] in the 2x2 Alert Eval Suite.
+class AlertEvalResult {
+  final String fixtureId;
+  final String category; // 'theft' | 'forgot' | 'benign'
+  final String expectedTool; // 'send_sms' | 'send_email' | 'none'
+  final String actualTool; // 'send_sms' | 'send_email' | 'none'
+  final Duration? ttft;
+  final Duration total;
+  final int framingTokens;
+  final int payloadTokens;
+  final bool declined;
+  final bool fallbackFired;
+  final Map<String, dynamic>? rawArgs;
+
+  const AlertEvalResult({
+    required this.fixtureId,
+    required this.category,
+    required this.expectedTool,
+    required this.actualTool,
+    required this.ttft,
+    required this.total,
+    required this.framingTokens,
+    required this.payloadTokens,
+    required this.declined,
+    required this.fallbackFired,
+    this.rawArgs,
+  });
+
+  bool get matchesExpected => actualTool == expectedTool;
+}
+
 /// Timing + parse result for one slow-loop turn.
 class TurnResult {
   final String label;
@@ -23,9 +172,12 @@ class TurnResult {
   final String? note;
   final Object? error;
 
+  final int framingTokens;
+  final int payloadTokens;
+
   bool get jsonOk => brief != null;
 
-  TurnResult({
+  const TurnResult({
     required this.label,
     required this.input,
     required this.rawOutput,
@@ -36,12 +188,17 @@ class TurnResult {
     this.notable = false,
     this.note,
     this.error,
+    this.framingTokens = 0,
+    this.payloadTokens = 0,
   });
 }
 
 class GemmaService {
   InferenceModel? _model;
   InferenceChat? _chat;
+
+  /// Active prompt mode for narrator and watch checks.
+  PromptMode promptMode = PromptMode.full;
 
   bool get isLoaded => _model != null;
   bool get hasChat => _chat != null;
@@ -56,6 +213,16 @@ Reply ONLY with single-line compact JSON, nothing else, no markdown:
 {"brief":"<one short sentence describing what is happening, using earlier events for context>","notable":<true only if something unusual or important happened, else false>,"note":"<if notable: short log entry including the time, else empty string>"}
 
 Example reply: {"brief":"Someone is reading at the table.","notable":false,"note":""}''';
+
+  /// Compact ~18-token narrator system prompt matched byte-for-byte with
+  /// `assets/prompts/prompt_contract.json` (`short_narrator_system`).
+  static const shortNarratorSystemPrompt =
+      'Home brief narrator. Output compact JSON: {"brief":"...","notable":bool,"note":"..."}';
+
+  /// Compact ~26-token unified watch system prompt matched byte-for-byte with
+  /// `assets/prompts/prompt_contract.json` (`short_watch_system`).
+  static const shortWatchSystemPrompt =
+      'Home watch agent. Call send_sms if watched item taken, send_email if left behind on exit, or reply {"action":"none"} if benign.';
 
   /// The one tool the exit check exposes. Gemma decides *whether* to call it
   /// and writes the message itself — no alert copy is hardcoded anywhere.
@@ -100,6 +267,32 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
     },
   );
 
+  /// Stripped tool schemas for `PromptMode.short` (~40 tokens total).
+  static const Tool _smsToolShort = Tool(
+    name: 'send_sms',
+    description: 'SMS owner when watched item taken.',
+    parameters: {
+      'type': 'object',
+      'properties': {
+        'message': {'type': 'string'},
+      },
+      'required': ['message'],
+    },
+  );
+
+  static const Tool _emailToolShort = Tool(
+    name: 'send_email',
+    description: 'Email owner when watched item left behind.',
+    parameters: {
+      'type': 'object',
+      'properties': {
+        'subject': {'type': 'string'},
+        'body': {'type': 'string'},
+      },
+      'required': ['subject', 'body'],
+    },
+  );
+
   Future<void> load({
     required String modelPath,
     required bool useGpu,
@@ -120,12 +313,25 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
     _chat = null;
   }
 
-  Future<void> startChat() async {
-    _chat = await _model!.createChat(systemInstruction: systemPrompt);
+  Future<void> startChat({PromptMode? mode}) async {
+    final activeMode = mode ?? promptMode;
+    promptMode = activeMode;
+    final instruction = activeMode == PromptMode.short
+        ? shortNarratorSystemPrompt
+        : systemPrompt;
+    _chat = await _model!.createChat(
+      systemInstruction: instruction,
+      temperature: 0.0,
+      randomSeed: 42,
+    );
   }
 
   Future<TurnResult> runTurn(String label, String text) async {
     final chat = _chat!;
+    final instruction = promptMode == PromptMode.short
+        ? shortNarratorSystemPrompt
+        : systemPrompt;
+    final split = estimateTokenSplit(instruction, text);
     final sw = Stopwatch()..start();
     Duration? ttft;
     Duration? toJson;
@@ -186,7 +392,190 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
       notable: parsed?['notable'] == true,
       note: parsed?['note'] as String?,
       error: error,
+      framingTokens: split.framingTokens,
+      payloadTokens: split.payloadTokens,
     );
+  }
+
+  /// Unified watch check for the fine-tuned model (`WatchMode.auto`): exposes
+  /// both `send_sms` and `send_email` under `ToolChoice.auto` so Gemma decides
+  /// whether the event log shows a theft (`send_sms`), a forgotten item on exit
+  /// (`send_email`), or benign activity (`none`).
+  Future<WatchAlertOutcome> runUnifiedWatchCheck({
+    required List<String> watchlist,
+    required String historyJson,
+    PromptMode? mode,
+  }) async {
+    final model = _model;
+    if (model == null) {
+      return const WatchAlertOutcome(toolName: 'none', total: Duration.zero);
+    }
+    final activeMode = mode ?? promptMode;
+    final items = watchlist.join(', ');
+    final sys = activeMode == PromptMode.short
+        ? shortWatchSystemPrompt
+        : 'You are a home security & assistant agent. Call send_sms if a '
+            'watched item was taken, call send_email if the person left a '
+            'watched item behind on the table, or reply {"action":"none"} '
+            'if the activity is normal.';
+    final userMsg = activeMode == PromptMode.short
+        ? 'Watched: $items. Events: $historyJson'
+        : 'Watched item(s): $items. Camera event log: $historyJson. '
+            'Decide whether to call send_sms (item taken), send_email '
+            '(item left behind when person left), or take no action.';
+    final tools = activeMode == PromptMode.short
+        ? const [_smsToolShort, _emailToolShort]
+        : const [_smsTool, _emailTool];
+
+    _chat = null;
+    final sw = Stopwatch()..start();
+    try {
+      final chat = await model.createChat(
+        systemInstruction: sys,
+        tools: tools,
+        supportsFunctionCalls: true,
+        modelType: ModelType.gemma4,
+        toolChoice: ToolChoice.auto,
+        temperature: 0.0,
+        randomSeed: 42,
+      );
+      await chat.addQueryChunk(Message.text(text: userMsg, isUser: true));
+      final call = await _awaitAnyToolCall(chat, const Duration(seconds: 30));
+      final total = sw.elapsed;
+      if (call.toolName == 'send_sms') {
+        final msg = call.args?['message']?.toString().trim();
+        if (msg != null && msg.isNotEmpty) {
+          return WatchAlertOutcome(
+            toolName: 'send_sms',
+            smsMessage: msg,
+            ttft: call.ttft,
+            total: total,
+          );
+        }
+      } else if (call.toolName == 'send_email') {
+        final subject = call.args?['subject']?.toString().trim();
+        final body = call.args?['body']?.toString().trim();
+        if (body != null && body.isNotEmpty) {
+          return WatchAlertOutcome(
+            toolName: 'send_email',
+            email: (
+              subject: (subject == null || subject.isEmpty)
+                  ? 'You forgot your $items'
+                  : subject,
+              body: body,
+            ),
+            ttft: call.ttft,
+            total: total,
+          );
+        }
+      }
+      return WatchAlertOutcome(
+        toolName: 'none',
+        ttft: call.ttft,
+        total: total,
+      );
+    } catch (e) {
+      debugPrint('[watch-unified] failed: $e');
+      return WatchAlertOutcome(
+        toolName: 'none',
+        total: sw.elapsed,
+        declined: true,
+      );
+    }
+  }
+
+  /// Runs a single [AlertEvalFixture] in the 2x2 harness and measures framing
+  /// vs. payload tokens, TTFT, total latency, tool selection accuracy, and
+  /// decline/fallback rates.
+  Future<AlertEvalResult> runAlertEval(
+    AlertEvalFixture fixture, {
+    required PromptMode promptMode,
+    required bool forceToolChoice,
+  }) async {
+    final model = _model;
+    final items = fixture.watchedItems.join(', ');
+    final sys = promptMode == PromptMode.short
+        ? shortWatchSystemPrompt
+        : 'You are a home security & assistant agent. Call send_sms if a '
+            'watched item was taken, call send_email if the person left a '
+            'watched item behind on the table, or reply {"action":"none"} '
+            'if the activity is normal.';
+    final userPayload = promptMode == PromptMode.short
+        ? 'Watched: $items. Events: ${fixture.eventsJson}'
+        : 'Watched item(s): $items. Camera event log: ${fixture.eventsJson}. '
+            'Decide whether to call send_sms (item taken), send_email '
+            '(item left behind when person left), or take no action.';
+    final toolSchemaJson = jsonEncode(
+      promptMode == PromptMode.short
+          ? [_smsToolShort.parameters, _emailToolShort.parameters]
+          : [_smsTool.parameters, _emailTool.parameters],
+    );
+    final split = estimateTokenSplit('$sys $toolSchemaJson', fixture.eventsJson);
+
+    if (model == null) {
+      return AlertEvalResult(
+        fixtureId: fixture.id,
+        category: fixture.category,
+        expectedTool: fixture.expectedTool,
+        actualTool: 'none',
+        ttft: null,
+        total: Duration.zero,
+        framingTokens: split.framingTokens,
+        payloadTokens: split.payloadTokens,
+        declined: true,
+        fallbackFired: false,
+      );
+    }
+
+    _chat = null;
+    final sw = Stopwatch()..start();
+    try {
+      final tools = promptMode == PromptMode.short
+          ? const [_smsToolShort, _emailToolShort]
+          : const [_smsTool, _emailTool];
+      final chat = await model.createChat(
+        systemInstruction: sys,
+        tools: tools,
+        supportsFunctionCalls: true,
+        modelType: ModelType.gemma4,
+        toolChoice: forceToolChoice ? ToolChoice.required : ToolChoice.auto,
+        temperature: 0.0,
+        randomSeed: 42,
+      );
+      await chat.addQueryChunk(Message.text(text: userPayload, isUser: true));
+      final call = await _awaitAnyToolCall(chat, const Duration(seconds: 30));
+      final total = sw.elapsed;
+      final actual = call.toolName ?? 'none';
+      final declined =
+          fixture.expectedTool != 'none' && actual == 'none';
+      return AlertEvalResult(
+        fixtureId: fixture.id,
+        category: fixture.category,
+        expectedTool: fixture.expectedTool,
+        actualTool: actual,
+        ttft: call.ttft,
+        total: total,
+        framingTokens: split.framingTokens,
+        payloadTokens: split.payloadTokens,
+        declined: declined,
+        fallbackFired: false,
+        rawArgs: call.args,
+      );
+    } catch (e) {
+      debugPrint('[alert-eval] ${fixture.id} failed: $e');
+      return AlertEvalResult(
+        fixtureId: fixture.id,
+        category: fixture.category,
+        expectedTool: fixture.expectedTool,
+        actualTool: 'none',
+        ttft: null,
+        total: sw.elapsed,
+        framingTokens: split.framingTokens,
+        payloadTokens: split.payloadTokens,
+        declined: fixture.expectedTool != 'none',
+        fallbackFired: false,
+      );
+    }
   }
 
   /// Forgot-item mode: the person left the room with watched item(s) still
@@ -216,6 +605,8 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
         supportsFunctionCalls: true,
         modelType: ModelType.gemma4,
         toolChoice: ToolChoice.required,
+        temperature: 0.0,
+        randomSeed: 42,
       );
       await chat.addQueryChunk(Message.text(
         text: '${history}The person just left the room WITHOUT their '
@@ -319,6 +710,8 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
         supportsFunctionCalls: true,
         modelType: ModelType.gemma4,
         toolChoice: toolChoice,
+        temperature: 0.0,
+        randomSeed: 42,
       );
       await chat.addQueryChunk(Message.text(text: prompt, isUser: true));
       // Generous bound: the engine serializes generations, so this turn may
@@ -341,6 +734,48 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
       debugPrint('[watch-alert] fallback composition also returned nothing');
     }
     return composed;
+  }
+
+  /// Awaits any tool call (`send_sms` or `send_email`) or normal text completion
+  /// and records time-to-first-token (`ttft`).
+  Future<({String? toolName, Map<String, dynamic>? args, Duration? ttft})>
+      _awaitAnyToolCall(InferenceChat chat, Duration timeout) {
+    final done = Completer<
+        ({String? toolName, Map<String, dynamic>? args, Duration? ttft})>();
+    final sw = Stopwatch()..start();
+    Duration? ttft;
+    StreamSubscription<ModelResponse>? sub;
+    Timer? timer;
+    var finishing = false;
+
+    Future<void> finish(String? toolName, Map<String, dynamic>? args) async {
+      if (finishing) return;
+      finishing = true;
+      timer?.cancel();
+      await sub?.cancel();
+      try {
+        await chat.close();
+      } catch (_) {}
+      done.complete((toolName: toolName, args: args, ttft: ttft));
+    }
+
+    timer = Timer(timeout, () => finish(null, null));
+    sub = chat.generateChatResponseAsync().listen(
+      (resp) {
+        ttft ??= sw.elapsed;
+        if (resp is FunctionCallResponse) {
+          finish(resp.name, resp.args);
+        } else if (resp is ParallelFunctionCallResponse &&
+            resp.calls.isNotEmpty) {
+          final first = resp.calls.first;
+          finish(first.name, first.args);
+        }
+      },
+      onDone: () => finish(null, null),
+      onError: (Object _) => finish(null, null),
+      cancelOnError: true,
+    );
+    return done.future;
   }
 
   /// Resolve with the first [toolName] call's arguments, null when the
@@ -413,6 +848,8 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
       // as _runWatchAlert; this closes the tool chat's session and takes over.
       chat = await model.createChat(
         systemInstruction: 'Reply with only the requested text, nothing else.',
+        temperature: 0.0,
+        randomSeed: 42,
       );
       await chat.addQueryChunk(Message.text(text: request, isUser: true));
       final buf = StringBuffer();
