@@ -269,6 +269,30 @@ def train_and_merge(
     merged.save_pretrained(output_merged_dir, safe_serialization=True)
     tokenizer.save_pretrained(output_merged_dir)
 
+    # Ensure raw tokenizer.json / tokenizer.model / chat_template.jinja from base_model
+    # are present in output_merged_dir (transformers 5.x fast-tokenizer save quirk).
+    try:
+        import shutil
+        from huggingface_hub import snapshot_download  # type: ignore
+
+        src_snap = Path(
+            snapshot_download(
+                base_model,
+                allow_patterns=[
+                    "*token*",
+                    "*.model",
+                    "*.jinja",
+                    "*processor*",
+                    "generation_config.json",
+                ],
+            )
+        )
+        for item in src_snap.iterdir():
+            if item.is_file():
+                shutil.copy2(item, output_merged_dir / item.name)
+    except Exception as exc:
+        print(f"[train_lora] Warning copying base tokenizer files: {exc}")
+
     verify_merged_weights_not_packed4bit(output_merged_dir)
     print(f"Merged fp16/bf16 checkpoint saved and verified at: {output_merged_dir}")
 
