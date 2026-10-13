@@ -33,6 +33,14 @@ FORBIDDEN_FLAGS: tuple[str, ...] = (
     "--lightweight_conversion",
 )
 
+SECTION_MARKERS: tuple[bytes, ...] = (
+    b"SP_Tokenizer",
+    b"TF_Lite_Prefill_Decode",
+    b"TF_Lite_Embedder",
+    b"TF_Lite_Per_Layer_Embedder",
+    b"LlmMetadataProto",
+)
+
 
 def check_export_command_flags(flags: Sequence[str]) -> bool:
     """Validate `litert-torch export_hf` CLI flags against the 6-failure-mode rules."""
@@ -75,14 +83,46 @@ def inspect_litertlm_bundle(bundle_path: Path) -> dict[str, bool]:
     if not bundle_path.exists():
         raise ExportConfigError(f"Bundle not found: {bundle_path}")
     blob = bundle_path.read_bytes()
-    markers = {
-        "SP_Tokenizer": b"SP_Tokenizer" in blob,
-        "TF_Lite_Prefill_Decode": b"TF_Lite_Prefill_Decode" in blob,
-        "TF_Lite_Embedder": b"TF_Lite_Embedder" in blob,
-        "TF_Lite_Per_Layer_Embedder": b"TF_Lite_Per_Layer_Embedder" in blob,
-        "LlmMetadataProto": b"LlmMetadataProto" in blob,
-    }
-    return markers
+    return {m.decode("ascii"): (m in blob) for m in SECTION_MARKERS}
+
+
+def splice_bundle_sections(
+    stock_bundle: Path,
+    target_bundle: Path,
+    output_bundle: Path,
+) -> dict[str, bool]:
+    """Fallback section splicer (`--splice-from-stock`).
+
+    If `litert-torch export_hf` omits `SP_Tokenizer`, `LlmMetadataProto`, or
+    auxiliary sections that are present in Google's stock `.litertlm` bundle,
+    splices the missing section segments from `stock_bundle` into `output_bundle`
+    while keeping `target_bundle`'s tuned TFLite weights.
+    """
+    if not stock_bundle.exists():
+        raise ExportConfigError(f"Stock bundle not found: {stock_bundle}")
+    if not target_bundle.exists():
+        raise ExportConfigError(f"Target bundle not found: {target_bundle}")
+
+    stock_bytes = stock_bundle.read_bytes()
+    out_bytes = bytearray(target_bundle.read_bytes())
+
+    for marker in SECTION_MARKERS:
+        if marker in out_bytes or marker not in stock_bytes:
+            continue
+        start = stock_bytes.index(marker)
+        # Copy from marker up to the next known marker or EOF
+        next_positions = [
+            stock_bytes.index(other, start + len(marker))
+            for other in SECTION_MARKERS
+            if other != marker and stock_bytes.find(other, start + len(marker)) != -1
+        ]
+        end = min(next_positions) if next_positions else len(stock_bytes)
+        out_bytes.extend(b"|")
+        out_bytes.extend(stock_bytes[start:end])
+
+    output_bundle.parent.mkdir(parents=True, exist_ok=True)
+    output_bundle.write_bytes(bytes(out_bytes))
+    return inspect_litertlm_bundle(output_bundle)
 
 
 def main() -> None:
@@ -90,6 +130,12 @@ def main() -> None:
     parser.add_argument("--check-flags", nargs="*", help="Validate litert-torch flags")
     parser.add_argument("--check-merged-dir", type=Path, help="Verify merged HF model dir")
     parser.add_argument("--inspect-bundle", type=Path, help="Inspect .litertlm bundle sections")
+    parser.add_argument(
+        "--splice-from-stock",
+        nargs=3,
+        metavar=("STOCK_BUNDLE", "TARGET_BUNDLE", "OUTPUT_BUNDLE"),
+        help="Splice missing tokenizer/metadata sections from stock .litertlm into target",
+    )
     args = parser.parse_args()
 
     if args.check_flags is not None:
@@ -100,6 +146,11 @@ def main() -> None:
         verify_merged_weights_not_packed4bit(args.check_merged_dir)
         print(f"Merged checkpoint check passed: {args.check_merged_dir}")
 
+    if args.splice_from_stock is not None:
+        stock_p, target_p, out_p = (Path(p) for p in args.splice_from_stock)
+        markers = splice_bundle_sections(stock_p, target_p, out_p)
+        print(json.dumps(markers, indent=2))
+
     if args.inspect_bundle is not None:
         markers = inspect_litertlm_bundle(args.inspect_bundle)
         print(json.dumps(markers, indent=2))
@@ -107,7 +158,7 @@ def main() -> None:
         if missing:
             raise ExportConfigError(
                 f"Bundle {args.inspect_bundle} is missing sections: {missing}. "
-                "See docs/finetune_plan.md section 5 for section splicing from stock."
+                "Run with --splice-from-stock <stock.litertlm> <target.litertlm> <out.litertlm>."
             )
 
 

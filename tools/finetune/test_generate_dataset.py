@@ -24,7 +24,9 @@ class TestGenerateDataset(unittest.TestCase):
         )
 
         contract_data = json.loads(contract.read_text(encoding="utf-8"))
+        expected_keys = {"task", "scenario", "expected_tool", "input_events_json", "tools", "messages"}
         for row in train_rows + eval_rows:
+            self.assertEqual(set(row.keys()), expected_keys)
             events = json.loads(row["input_events_json"])
             for ev in events:
                 self.assertIsNotNone(

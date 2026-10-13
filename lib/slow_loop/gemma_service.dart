@@ -736,7 +736,8 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
     return composed;
   }
 
-  /// Awaits any tool call (`send_sms` or `send_email`) or normal text completion
+  /// Awaits any tool call (`send_sms` or `send_email`) — either via native
+  /// `FunctionCallResponse` or via JSON `{"tool_call":...}` in `TextResponse` —
   /// and records time-to-first-token (`ttft`).
   Future<({String? toolName, Map<String, dynamic>? args, Duration? ttft})>
       _awaitAnyToolCall(InferenceChat chat, Duration timeout) {
@@ -744,6 +745,7 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
         ({String? toolName, Map<String, dynamic>? args, Duration? ttft})>();
     final sw = Stopwatch()..start();
     Duration? ttft;
+    final textBuf = StringBuffer();
     StreamSubscription<ModelResponse>? sub;
     Timer? timer;
     var finishing = false;
@@ -756,6 +758,14 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
       try {
         await chat.close();
       } catch (_) {}
+      if (toolName == null) {
+        final parsed = parseToolCallFromText(textBuf.toString());
+        if (parsed != null) {
+          done.complete(
+              (toolName: parsed.toolName, args: parsed.args, ttft: ttft));
+          return;
+        }
+      }
       done.complete((toolName: toolName, args: args, ttft: ttft));
     }
 
@@ -769,6 +779,12 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
             resp.calls.isNotEmpty) {
           final first = resp.calls.first;
           finish(first.name, first.args);
+        } else if (resp is TextResponse) {
+          textBuf.write(resp.token);
+          final parsed = parseToolCallFromText(textBuf.toString());
+          if (parsed != null) {
+            finish(parsed.toolName, parsed.args);
+          }
         }
       },
       onDone: () => finish(null, null),
@@ -910,4 +926,35 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
     } catch (_) {}
     return null;
   }
+}
+
+/// Parses a JSON `{"tool_call":{"name":"...","arguments":{...}}}` payload
+/// emitted via `TextResponse` when the fine-tuned model outputs its SFT JSON
+/// format directly. Returns null for `{"action":"none"}` or incomplete text.
+({String toolName, Map<String, dynamic>? args})? parseToolCallFromText(
+    String text) {
+  final start = text.indexOf('{');
+  final end = text.lastIndexOf('}');
+  if (start < 0 || end <= start) return null;
+  try {
+    final decoded = jsonDecode(text.substring(start, end + 1));
+    if (decoded is Map<String, dynamic>) {
+      final tc = decoded['tool_call'];
+      if (tc is Map<String, dynamic>) {
+        final name = tc['name']?.toString();
+        final args = tc['arguments'];
+        if (name != null && name.isNotEmpty) {
+          return (
+            toolName: name,
+            args: args is Map<String, dynamic>
+                ? args
+                : (args is Map
+                    ? args.map((k, v) => MapEntry(k.toString(), v))
+                    : null),
+          );
+        }
+      }
+    }
+  } catch (_) {}
+  return null;
 }

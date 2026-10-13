@@ -208,20 +208,22 @@ class _DemoScreenState extends State<DemoScreen> {
   /// Watch the event stream for exit-check and theft-check triggers in both
   /// live and scripted feeds.
   void _handleWatchEvents(List<Map<String, String>> events) {
-    final Set<String> present;
+    final WatchDecision decision;
     if (_mode == FeedMode.live) {
-      present = _differ?.stablePresent ?? const <String>{};
+      decision = evaluateWatchEvents(
+        watchMode: _watchMode,
+        events: events,
+        watchlist: _watchlist.value,
+        stablePresent: _differ?.stablePresent ?? const <String>{},
+      );
     } else {
-      updateScriptedPresent(_scriptedPresent, events);
-      present = _scriptedPresent;
+      decision = evaluateScriptedWatchTurn(
+        watchMode: _watchMode,
+        events: events,
+        watchlist: _watchlist.value,
+        scriptedPresent: _scriptedPresent,
+      );
     }
-
-    final decision = evaluateWatchEvents(
-      watchMode: _watchMode,
-      events: events,
-      watchlist: _watchlist.value,
-      stablePresent: present,
-    );
     switch (decision) {
       case WatchNone():
         return;

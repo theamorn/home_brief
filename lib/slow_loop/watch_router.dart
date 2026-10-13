@@ -49,6 +49,33 @@ void updateScriptedPresent(
   }
 }
 
+/// Evaluates a scripted batch of events while maintaining [scriptedPresent]
+/// across turns so same-batch `person entered` / `<item> removed` / `person left`
+/// transitions behave identically to live frame-by-frame `EventDiffer` state.
+WatchDecision evaluateScriptedWatchTurn({
+  required WatchMode watchMode,
+  required List<Map<String, String>> events,
+  required Set<String> watchlist,
+  required Set<String> scriptedPresent,
+}) {
+  // Apply appearances/removals before evaluating, but keep 'person' in the
+  // snapshot if they were present before or entered during this turn so a
+  // same-batch `<item> removed` + `person left` is still recognized.
+  final hadPerson = scriptedPresent.contains('person') ||
+      events.any((e) => e['e'] == 'person entered');
+  updateScriptedPresent(scriptedPresent, events);
+  final effectivePresent = <String>{
+    ...scriptedPresent,
+    if (hadPerson) 'person',
+  };
+  return evaluateWatchEvents(
+    watchMode: watchMode,
+    events: events,
+    watchlist: watchlist,
+    stablePresent: effectivePresent,
+  );
+}
+
 /// Evaluates a batch of events against the user's [watchlist] and
 /// [stablePresent] set under the active [watchMode].
 WatchDecision evaluateWatchEvents({
@@ -61,15 +88,29 @@ WatchDecision evaluateWatchEvents({
     return const WatchNone();
   }
 
+  final personInvolved = stablePresent.contains('person') ||
+      events.any((e) => e['e'] == 'person left' || e['e'] == 'person entered');
+
+  // Track net removals within this event batch so a brief occlusion
+  // (`cell phone removed` followed by `cell phone appeared` in the same batch,
+  // or still present in `stablePresent`) does not false-trigger.
+  final netRemoved = <String>{};
+  for (final e in events) {
+    final s = e['e'] ?? '';
+    if (s.endsWith(' removed')) {
+      final label = s.substring(0, s.length - ' removed'.length);
+      if (watchlist.contains(label)) netRemoved.add(label);
+    } else if (s.endsWith(' appeared')) {
+      final label = s.substring(0, s.length - ' appeared'.length);
+      netRemoved.remove(label);
+    }
+  }
+
   final taken = <String>[];
-  if (stablePresent.contains('person')) {
-    for (final e in events) {
-      final s = e['e'] ?? '';
-      if (s.endsWith(' removed')) {
-        final label = s.substring(0, s.length - ' removed'.length);
-        if (watchlist.contains(label) && !taken.contains(label)) {
-          taken.add(label);
-        }
+  if (personInvolved) {
+    for (final label in netRemoved) {
+      if (!stablePresent.contains(label) && !taken.contains(label)) {
+        taken.add(label);
       }
     }
   }

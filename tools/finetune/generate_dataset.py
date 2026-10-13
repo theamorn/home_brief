@@ -212,7 +212,9 @@ def _format_training_row(
         return {
             "task": "narrator",
             "scenario": episode["scenario"],
+            "expected_tool": "none",
             "input_events_json": episode["events_json"],
+            "tools": [],
             "messages": [
                 {"role": "system", "content": sys_prompt},
                 {"role": "user", "content": user_msg},

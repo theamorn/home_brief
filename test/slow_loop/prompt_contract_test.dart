@@ -50,4 +50,15 @@ void main() {
     expect(summary.p90ToJson, const Duration(milliseconds: 1000));
     expect(summary.jsonValidRate, 1.0);
   });
+
+  test('parseToolCallFromText extracts tool_call JSON emitted as TextResponse', () {
+    final sms = parseToolCallFromText(
+      '{"tool_call":{"name":"send_sms","arguments":{"message":"Phone taken at 0:12"}}}',
+    );
+    expect(sms?.toolName, 'send_sms');
+    expect(sms?.args?['message'], 'Phone taken at 0:12');
+
+    final benign = parseToolCallFromText('{"action":"none"}');
+    expect(benign, isNull);
+  });
 }

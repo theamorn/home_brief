@@ -6,6 +6,8 @@ import unittest
 from verify_bundle import (
     ExportConfigError,
     check_export_command_flags,
+    inspect_litertlm_bundle,
+    splice_bundle_sections,
     verify_merged_weights_not_packed4bit,
 )
 
@@ -43,6 +45,23 @@ class TestVerifyBundle(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertTrue(verify_merged_weights_not_packed4bit(Path(tmp)))
+
+    def test_splice_bundle_sections_copies_missing_markers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stock = Path(tmp) / "stock.litertlm"
+            target = Path(tmp) / "target.litertlm"
+            out = Path(tmp) / "spliced.litertlm"
+            stock.write_bytes(
+                b"HEADER|SP_Tokenizer:tokbytes|TF_Lite_Prefill_Decode:main|"
+                b"TF_Lite_Embedder:emb|TF_Lite_Per_Layer_Embedder:ple|LlmMetadataProto:meta"
+            )
+            target.write_bytes(
+                b"HEADER|TF_Lite_Prefill_Decode:tuned_main|"
+                b"TF_Lite_Embedder:tuned_emb|TF_Lite_Per_Layer_Embedder:tuned_ple"
+            )
+            splice_bundle_sections(stock, target, out)
+            markers = inspect_litertlm_bundle(out)
+            self.assertTrue(all(markers.values()))
 
 
 if __name__ == "__main__":
