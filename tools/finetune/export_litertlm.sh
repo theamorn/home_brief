@@ -49,14 +49,44 @@ fi
 
 # litert-lm-builder wheels are built with Google's internal protoc (gencode 7.35.1),
 # which is newer than public PyPI protobuf (6.x) and trips ValidateProtobufRuntimeVersion.
+# Also litert-torch-nightly omits core.image_gen imported by bonsai_flux2 in exportables.py.
 python3 - << 'PYEOF'
-import google.protobuf.runtime_version as rv
+import importlib.util
 from pathlib import Path
+import google.protobuf.runtime_version as rv
+
 p = Path(rv.__file__)
 txt = p.read_text()
 if "raise VersionError(msg)" in txt:
     p.write_text(txt.replace("raise VersionError(msg)", "return  # patched for litert_lm_builder gencode 7.x"))
     print("[export_litertlm] Patched protobuf runtime_version check at", p)
+
+spec = importlib.util.find_spec("litert_torch")
+if spec and spec.origin:
+    core_dir = Path(spec.origin).parent / "generative/export_hf/core/image_gen"
+    core_dir.mkdir(parents=True, exist_ok=True)
+    stub_code = '''class _DummyMeta(type):
+    def __getattr__(cls, name):
+        return _Dummy
+    def __call__(cls, *args, **kwargs):
+        return _Dummy
+
+class _Dummy(metaclass=_DummyMeta):
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__()
+    def __init__(self, *args, **kwargs):
+        pass
+    def __call__(self, *args, **kwargs):
+        return self
+    def __getattr__(self, name):
+        return _Dummy
+
+def __getattr__(name):
+    return _Dummy
+'''
+    (core_dir / "__init__.py").write_text(stub_code)
+    (core_dir / "image_gen_model.py").write_text(stub_code)
+    print("[export_litertlm] Created missing image_gen stub at", core_dir)
 PYEOF
 
 HELP_TEXT="$(litert-torch export_hf --help 2>&1 || true)"
