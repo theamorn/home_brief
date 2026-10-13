@@ -5,17 +5,73 @@ Trains a rank-16 LoRA adapter on `tools/finetune/data/train.jsonl`, evaluates on
 `tools/finetune/data/eval.jsonl`, and writes a **merged fp16/bf16** HuggingFace
 checkpoint (`/tmp/gemma4_e2b_merged`) ready for `litert-torch export_hf`.
 
-IMPORTANT: Never pass unmerged PEFT adapters or 4-bit packed BitsAndBytes
-weights directly to `litert-torch`; this script always merges the adapter into
-fp16/bf16 weights and runs `verify_merged_weights_not_packed4bit()` before exit.
+Handles three Gemma 4 multimodal specifics automatically:
+1. `Gemma4ClippableLinear` wrappers: resolves exact `torch.nn.Linear` submodule
+   paths (e.g. `...q_proj.linear` or `...q_proj`) in the language backbone while
+   skipping `vision_tower` / `audio_tower` and `Gemma4ClippableLinear` containers.
+2. `mm_token_type_ids` / `token_type_ids`: injects zero tensors in the data
+   collator when required by `Gemma4ForConditionalGeneration.forward()`.
+3. Pre-renders `messages` via `tokenizer.apply_chat_template(..., tokenize=False)`
+   so `TRL` does not inject tool schemas from the metadata columns.
 """
 
 from __future__ import annotations
 
 import argparse
+import inspect
 from pathlib import Path
+from typing import Any
 
 from verify_bundle import verify_merged_weights_not_packed4bit
+
+TARGET_PROJECTION_NAMES: frozenset[str] = frozenset(
+    {
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "o_proj",
+        "gate_proj",
+        "up_proj",
+        "down_proj",
+    }
+)
+
+SKIP_MULTIMODAL_SUBTREES: tuple[str, ...] = (
+    "vision_tower",
+    "audio_tower",
+    "embed_vision",
+    "embed_audio",
+    "multi_modal_projector",
+)
+
+
+def find_language_linear_modules(model: Any, linear_cls: type) -> list[str]:
+    """Return exact full module names of `torch.nn.Linear` layers in the text backbone.
+
+    In `google/gemma-4-E2B-it`, projections may be wrapped in `Gemma4ClippableLinear`
+    whose child `.linear` is the actual `torch.nn.Linear`. Matching `"q_proj"`
+    directly hits the outer `Gemma4ClippableLinear` and raises a PEFT `ValueError`.
+    By filtering on `isinstance(module, torch.nn.Linear)` and returning full module
+    paths, PEFT only ever wraps supported `torch.nn.Linear` layers.
+    """
+    matched: list[str] = []
+    for name, module in model.named_modules():
+        if not isinstance(module, linear_cls):
+            continue
+        parts = name.split(".")
+        if any(skip in parts for skip in SKIP_MULTIMODAL_SUBTREES):
+            continue
+        if parts[-1] in TARGET_PROJECTION_NAMES or (
+            len(parts) >= 2
+            and parts[-1] == "linear"
+            and parts[-2] in TARGET_PROJECTION_NAMES
+        ):
+            matched.append(name)
+    if not matched:
+        raise RuntimeError(
+            "No language-backbone torch.nn.Linear modules matched TARGET_PROJECTION_NAMES."
+        )
+    return matched
 
 
 def train_and_merge(
@@ -31,6 +87,7 @@ def train_and_merge(
     from datasets import load_dataset  # type: ignore
     from peft import LoraConfig, get_peft_model  # type: ignore
     import torch  # type: ignore
+    import torch.nn as nn  # type: ignore
     from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore
     from trl import SFTConfig, SFTTrainer  # type: ignore
 
@@ -45,52 +102,104 @@ def train_and_merge(
         device_map="auto",
     )
 
+    # Collect forward signature parameters before wrapping with PEFT so our
+    # collator knows whether `token_type_ids` / `mm_token_type_ids` are needed.
+    forward_params: set[str] = set(
+        inspect.signature(model.forward).parameters.keys()
+    )
+    if hasattr(model, "model") and hasattr(model.model, "forward"):
+        forward_params |= set(
+            inspect.signature(model.model.forward).parameters.keys()
+        )
+
+    target_modules = find_language_linear_modules(model, nn.Linear)
+    print(
+        f"[train_lora] Matched {len(target_modules)} torch.nn.Linear modules "
+        f"(first 3: {target_modules[:3]})"
+    )
+
     peft_config = LoraConfig(
         r=lora_r,
         lora_alpha=lora_alpha,
         lora_dropout=0.05,
         bias="none",
         task_type="CAUSAL_LM",
-        target_modules=[
-            "q_proj",
-            "k_proj",
-            "v_proj",
-            "o_proj",
-            "gate_proj",
-            "up_proj",
-            "down_proj",
-        ],
+        target_modules=target_modules,
     )
     model = get_peft_model(model, peft_config)
     model.print_trainable_parameters()
 
-    dataset = load_dataset(
+    raw_dataset = load_dataset(
         "json",
         data_files={"train": str(train_jsonl), "eval": str(eval_jsonl)},
     )
 
-    sft_args = SFTConfig(
-        output_dir=str(output_merged_dir.parent / "lora_checkpoints"),
-        num_train_epochs=epochs,
-        per_device_train_batch_size=4,
-        gradient_accumulation_steps=4,
-        learning_rate=learning_rate,
-        lr_scheduler_type="cosine",
-        warmup_ratio=0.05,
-        logging_steps=10,
-        eval_strategy="epoch",
-        save_strategy="no",
-        max_seq_length=1024,
-        bf16=torch.cuda.is_available(),
-        fp16=not torch.cuda.is_available(),
-        seed=42,
-    )
+    def _to_text(example: dict[str, Any]) -> dict[str, str]:
+        rendered = tokenizer.apply_chat_template(
+            example["messages"],
+            tokenize=False,
+            add_generation_prompt=False,
+        )
+        return {"text": rendered}
+
+    remove_cols = list(raw_dataset["train"].column_names)
+    dataset = raw_dataset.map(_to_text, remove_columns=remove_cols)
+
+    def gemma4_data_collator(features: list[dict[str, Any]]) -> dict[str, Any]:
+        pad_inputs = []
+        for f in features:
+            ids = f["input_ids"]
+            mask = f.get("attention_mask", [1] * len(ids))
+            pad_inputs.append({"input_ids": ids, "attention_mask": mask})
+
+        batch = tokenizer.pad(
+            pad_inputs,
+            padding=True,
+            return_tensors="pt",
+        )
+        labels = batch["input_ids"].clone()
+        labels[batch["attention_mask"] == 0] = -100
+        batch["labels"] = labels
+
+        # Gemma 3 / Gemma 4 multimodal causal LM forward pass requires
+        # token_type_ids / mm_token_type_ids during training even on text-only data.
+        if "token_type_ids" in forward_params and "token_type_ids" not in batch:
+            batch["token_type_ids"] = torch.zeros_like(batch["input_ids"])
+        if "mm_token_type_ids" in forward_params and "mm_token_type_ids" not in batch:
+            batch["mm_token_type_ids"] = torch.zeros_like(batch["input_ids"])
+        return batch
+
+    sft_sig = inspect.signature(SFTConfig.__init__).parameters
+    sft_kwargs: dict[str, Any] = {
+        "output_dir": str(output_merged_dir.parent / "lora_checkpoints"),
+        "num_train_epochs": epochs,
+        "per_device_train_batch_size": 4,
+        "gradient_accumulation_steps": 4,
+        "learning_rate": learning_rate,
+        "lr_scheduler_type": "cosine",
+        "warmup_ratio": 0.05,
+        "logging_steps": 10,
+        "eval_strategy": "epoch",
+        "save_strategy": "no",
+        "bf16": torch.cuda.is_available(),
+        "fp16": not torch.cuda.is_available(),
+        "seed": 42,
+    }
+    if "max_length" in sft_sig:
+        sft_kwargs["max_length"] = 1024
+    elif "max_seq_length" in sft_sig:
+        sft_kwargs["max_seq_length"] = 1024
+    if "dataset_text_field" in sft_sig:
+        sft_kwargs["dataset_text_field"] = "text"
+
+    sft_args = SFTConfig(**sft_kwargs)
 
     trainer = SFTTrainer(
         model=model,
         processing_class=tokenizer,
         train_dataset=dataset["train"],
         eval_dataset=dataset["eval"],
+        data_collator=gemma4_data_collator,
         args=sft_args,
     )
     trainer.train()

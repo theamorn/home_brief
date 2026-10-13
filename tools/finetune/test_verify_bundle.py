@@ -63,6 +63,36 @@ class TestVerifyBundle(unittest.TestCase):
             markers = inspect_litertlm_bundle(out)
             self.assertTrue(all(markers.values()))
 
+    def test_find_language_linear_modules_handles_gemma4_clippable_linear(self):
+        from train_lora import find_language_linear_modules
+
+        class FakeLinear:
+            pass
+
+        class FakeGemma4ClippableLinear:
+            pass
+
+        class FakeModel:
+            def named_modules(self):
+                return [
+                    ("model.vision_tower.layers.0.self_attn.q_proj", FakeGemma4ClippableLinear()),
+                    ("model.vision_tower.layers.0.self_attn.q_proj.linear", FakeLinear()),
+                    ("model.audio_tower.layers.0.self_attn.k_proj", FakeGemma4ClippableLinear()),
+                    ("model.audio_tower.layers.0.self_attn.k_proj.linear", FakeLinear()),
+                    ("model.language_model.layers.0.self_attn.q_proj", FakeGemma4ClippableLinear()),
+                    ("model.language_model.layers.0.self_attn.q_proj.linear", FakeLinear()),
+                    ("model.language_model.layers.0.mlp.gate_proj", FakeLinear()),
+                ]
+
+        matched = find_language_linear_modules(FakeModel(), FakeLinear)
+        self.assertEqual(
+            matched,
+            [
+                "model.language_model.layers.0.self_attn.q_proj.linear",
+                "model.language_model.layers.0.mlp.gate_proj",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
