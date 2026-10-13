@@ -1,0 +1,9 @@
+torch>=2.4.0
+transformers>=4.49.0
+datasets>=3.0.0
+peft>=0.14.0
+trl>=0.14.0
+accelerate>=1.2.0
+bitsandbytes>=0.45.0
+litert-torch-nightly
+google-genai>=1.0.0
