@@ -1,0 +1,90 @@
+import 'dart:convert';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:home_brief/slow_loop/demo_script.dart';
+import 'package:home_brief/slow_loop/watch_router.dart';
+
+void main() {
+  test('demoScene and alertEvalFixtures use only valid EventDiffer vocabulary strings', () {
+    final validPattern = RegExp(
+      r'^(person entered|person left|person moved closer|person moved away|'
+      r'hands raised|person sat|person stood up|'
+      r'.+ appeared|.+ removed|.+ count: \d+ -> \d+|'
+      r'.+ moved to the (left|center|right)|person holding .+)$',
+    );
+    for (final turn in demoScene) {
+      for (final e in turn.decodedEvents) {
+        expect(
+          validPattern.hasMatch(e['e']!),
+          isTrue,
+          reason: 'Invalid event in demoScene: ${e['e']}',
+        );
+      }
+    }
+    expect(alertEvalFixtures.length, greaterThanOrEqualTo(12));
+    for (final fixture in alertEvalFixtures) {
+      final events = jsonDecode(fixture.eventsJson) as List<dynamic>;
+      for (final raw in events) {
+        final ev = (raw as Map)['e'] as String;
+        expect(
+          validPattern.hasMatch(ev),
+          isTrue,
+          reason: 'Invalid event in fixture ${fixture.id}: $ev',
+        );
+      }
+    }
+  });
+
+  test('WatchMode.auto emits WatchUnifiedCandidate for theft and forgot, and WatchNone for unrelated events', () {
+    final theft = evaluateWatchEvents(
+      watchMode: WatchMode.auto,
+      events: const [
+        {'t': '0:14', 'e': 'cell phone removed'},
+      ],
+      watchlist: const {'cell phone'},
+      stablePresent: const {'person'},
+    );
+    expect(theft, isA<WatchUnifiedCandidate>());
+    expect((theft as WatchUnifiedCandidate).taken, ['cell phone']);
+
+    final forgot = evaluateWatchEvents(
+      watchMode: WatchMode.auto,
+      events: const [
+        {'t': '0:19', 'e': 'person left'},
+      ],
+      watchlist: const {'cell phone'},
+      stablePresent: const {'cell phone'},
+    );
+    expect(forgot, isA<WatchUnifiedCandidate>());
+    expect((forgot as WatchUnifiedCandidate).leftBehind, ['cell phone']);
+
+    final unrelated = evaluateWatchEvents(
+      watchMode: WatchMode.auto,
+      events: const [
+        {'t': '0:05', 'e': 'person moved closer'},
+      ],
+      watchlist: const {'cell phone'},
+      stablePresent: const {'person', 'cell phone'},
+    );
+    expect(unrelated, isA<WatchNone>());
+  });
+
+  test('updateScriptedPresent tracks appeared, entered, removed, and left events for scripted mode parity', () {
+    final present = <String>{};
+    updateScriptedPresent(present, const [
+      {'t': '0:02', 'e': 'person entered'},
+      {'t': '0:05', 'e': 'cell phone appeared'},
+    ]);
+    expect(present, containsAll(['person', 'cell phone']));
+
+    final decision = evaluateWatchEvents(
+      watchMode: WatchMode.forgot,
+      events: const [
+        {'t': '0:19', 'e': 'person left'},
+      ],
+      watchlist: const {'cell phone'},
+      stablePresent: present,
+    );
+    expect(decision, isA<WatchForgot>());
+    expect((decision as WatchForgot).leftBehind, ['cell phone']);
+  });
+}

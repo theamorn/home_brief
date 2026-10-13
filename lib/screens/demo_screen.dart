@@ -16,6 +16,7 @@ import '../slow_loop/alert_service.dart';
 import '../slow_loop/demo_script.dart';
 import '../slow_loop/gemma_service.dart';
 import '../slow_loop/slow_loop_controller.dart';
+import '../slow_loop/watch_router.dart';
 import '../widgets/camera_preview_panel.dart';
 import 'event_history_screen.dart';
 import 'harness_screen.dart';
@@ -30,12 +31,6 @@ import 'watchlist_screen.dart';
 /// **scripted** (replays `demoScene`) — the scripted feed is the rehearsal /
 /// on-the-day backup when camera or lighting fails.
 enum FeedMode { live, scripted }
-
-/// What the watchlist protects against.
-/// [monitoring]: someone (a person must be in frame) takes a watched item →
-/// short SMS. [forgot]: the person leaves while a watched item is still on
-/// the table → detailed story email.
-enum WatchMode { monitoring, forgot }
 
 class DemoScreen extends StatefulWidget {
   const DemoScreen({super.key});
@@ -111,6 +106,7 @@ class _DemoScreenState extends State<DemoScreen> {
   // Scripted mode.
   Timer? _scriptTimer;
   int _scriptIndex = 0;
+  final Set<String> _scriptedPresent = <String>{};
 
   FeedMode _mode = FeedMode.scripted;
   WatchMode _watchMode = WatchMode.monitoring;
@@ -213,42 +209,36 @@ class _DemoScreenState extends State<DemoScreen> {
     if (_narratorOn && !_exitCheckBusy) _loop?.addEvents(events);
   }
 
-  /// Watch the live event stream for the exit-check and theft-check triggers.
+  /// Watch the event stream for exit-check and theft-check triggers in both
+  /// live and scripted feeds.
   void _handleWatchEvents(List<Map<String, String>> events) {
-    if (_mode != FeedMode.live) return;
-    switch (_watchMode) {
-      case WatchMode.monitoring:
-        // Someone takes a watched item: it leaves the scene while a person
-        // (a hand counts) is in frame → short SMS.
-        final taken = <String>[];
-        for (final e in events) {
-          final text = e['e'] ?? '';
-          if (text.endsWith(' removed')) {
-            final label = text.substring(0, text.length - ' removed'.length);
-            if (_watchlist.value.contains(label)) taken.add(label);
-          }
-        }
-        if (taken.isEmpty) return;
-        final present = _differ?.stablePresent ?? const <String>{};
-        if (!present.contains('person')) {
-          _noteSkip('Monitoring: $taken gone but no person in frame — '
-              'not treated as taken.');
-          return;
-        }
+    final Set<String> present;
+    if (_mode == FeedMode.live) {
+      present = _differ?.stablePresent ?? const <String>{};
+    } else {
+      updateScriptedPresent(_scriptedPresent, events);
+      present = _scriptedPresent;
+    }
+
+    final decision = evaluateWatchEvents(
+      watchMode: _watchMode,
+      events: events,
+      watchlist: _watchlist.value,
+      stablePresent: present,
+    );
+    switch (decision) {
+      case WatchNone():
+        return;
+      case WatchTheft(:final taken):
         _runTheftCheck(taken);
-      case WatchMode.forgot:
-        // The person walks away leaving a watched item on the table →
-        // detailed story email.
-        if (!events.any((e) => e['e'] == 'person left')) return;
-        final present = _differ?.stablePresent ?? const <String>{};
-        final leftBehind =
-            _watchlist.value.where(present.contains).toList()..sort();
-        if (leftBehind.isEmpty) {
-          _noteSkip('Forgot check: person left, no watched item remains — '
-              'nothing forgotten.');
-          return;
-        }
+      case WatchForgot(:final leftBehind):
         _runForgotCheck(leftBehind);
+      case WatchUnifiedCandidate(:final taken, :final leftBehind):
+        if (taken.isNotEmpty) {
+          _runTheftCheck(taken);
+        } else if (leftBehind.isNotEmpty) {
+          _runForgotCheck(leftBehind);
+        }
     }
   }
 
@@ -404,6 +394,7 @@ class _DemoScreenState extends State<DemoScreen> {
     _frame.value = null;
     _recentEvents.value = const [];
     _allEvents.value = const [];
+    _scriptedPresent.clear();
     // Full alert-state reset: Stop→Start must not carry over a cooldown
     // from the previous run.
     _lastTheftCheckAt = null;
