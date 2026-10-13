@@ -96,3 +96,26 @@ WatchDecision evaluateWatchEvents({
       return const WatchNone();
   }
 }
+
+/// Dispatches the outcome of a unified watch check (`send_sms`, `send_email`,
+/// or `none`) to the caller's alert callbacks. Returns true if an alert fired.
+Future<bool> dispatchUnifiedWatchOutcome({
+  required String toolName,
+  required String? smsMessage,
+  required ({String subject, String body})? email,
+  required Future<bool> Function(String message) onSms,
+  required Future<bool> Function({required String subject, required String body})
+      onEmail,
+  required void Function(String note) onNone,
+}) async {
+  if (toolName == 'send_sms' && smsMessage != null && smsMessage.isNotEmpty) {
+    await onSms(smsMessage);
+    return true;
+  }
+  if (toolName == 'send_email' && email != null) {
+    await onEmail(subject: email.subject, body: email.body);
+    return true;
+  }
+  onNone('Gemma: normal activity — no alert needed.');
+  return false;
+}

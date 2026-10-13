@@ -109,12 +109,13 @@ class _DemoScreenState extends State<DemoScreen> {
   final Set<String> _scriptedPresent = <String>{};
 
   FeedMode _mode = FeedMode.scripted;
-  WatchMode _watchMode = WatchMode.monitoring;
+  WatchMode _watchMode = WatchMode.auto;
+  PromptMode _promptMode = PromptMode.short;
 
-  /// Continuous narration (the brief loop). OFF by default: it shares the
-  /// serialized engine with the watch alerts. Toggle it on from the menu for
-  /// the talk's brief-panel demo.
-  bool _narratorOn = false;
+  /// Continuous narration (the brief loop). With the LoRA-tuned model and
+  /// `PromptMode.short` (~40-token framing), narrator turns finish fast enough
+  /// to stay ON by default alongside `WatchMode.auto`.
+  bool _narratorOn = true;
   bool _gemmaReady = false;
   bool _running = false;
   bool _busy = false;
@@ -184,7 +185,7 @@ class _DemoScreenState extends State<DemoScreen> {
   /// once; a no-op if Gemma isn't loaded or the loop already exists.
   Future<void> _ensureLoop() async {
     if (!_gemmaReady || _loop != null) return;
-    await _gemma.startChat();
+    await _gemma.startChat(mode: _promptMode);
     final loop = SlowLoopController(runTurn: _gemma.runTurn);
     _resultsSub?.cancel();
     _resultsSub = loop.results.listen(_onResult);
@@ -201,11 +202,6 @@ class _DemoScreenState extends State<DemoScreen> {
     _recentEvents.value = merged.length > _recentCap
         ? merged.sublist(merged.length - _recentCap)
         : merged;
-    // Narrator is OPT-IN: continuous narration turns share the one serialized
-    // engine with the watch alerts and kept starving them. Default mode is
-    // event-driven only — Gemma runs *solely* when an alert triggers, and the
-    // alert prompt carries the accumulated event log instead ("the fastest
-    // inference is the one you don't run").
     if (_narratorOn && !_exitCheckBusy) _loop?.addEvents(events);
   }
 
@@ -234,11 +230,7 @@ class _DemoScreenState extends State<DemoScreen> {
       case WatchForgot(:final leftBehind):
         _runForgotCheck(leftBehind);
       case WatchUnifiedCandidate(:final taken, :final leftBehind):
-        if (taken.isNotEmpty) {
-          _runTheftCheck(taken);
-        } else if (leftBehind.isNotEmpty) {
-          _runForgotCheck(leftBehind);
-        }
+        _runUnifiedWatchCheck(taken: taken, leftBehind: leftBehind);
     }
   }
 
@@ -373,7 +365,77 @@ class _DemoScreenState extends State<DemoScreen> {
     } finally {
       _exitCheckBusy = false;
       if (_narratorOn && _gemmaReady) {
-        unawaited(_gemma.startChat().catchError((_) {}));
+        unawaited(_gemma.startChat(mode: _promptMode).catchError((_) {}));
+      }
+      _loop?.paused = false;
+    }
+  }
+
+  /// Autonomous unified watch check (`WatchMode.auto`): sends the watched
+  /// items + recent event log with `ToolChoice.auto` over both `send_sms` and
+  /// `send_email`, so the fine-tuned model decides between theft SMS,
+  /// forgotten-item email, or normal silence without `ToolChoice.required`.
+  Future<void> _runUnifiedWatchCheck({
+    required List<String> taken,
+    required List<String> leftBehind,
+  }) async {
+    if (_exitCheckBusy) return;
+    if (!_gemmaReady) {
+      _noteSkip('Watch alert skipped: load Gemma first.');
+      return;
+    }
+    final now = DateTime.now();
+    if (_lastTheftCheckAt != null) {
+      final cooldown = _lastTheftFired ? _alertCooldown : _declineCooldown;
+      final left = cooldown - now.difference(_lastTheftCheckAt!);
+      if (left > Duration.zero) {
+        _noteSkip('Watch alert skipped: cooling down '
+            '(${left.inSeconds + 1}s left — Restart run resets it).');
+        return;
+      }
+    }
+
+    final runId = _runId;
+    _exitCheckBusy = true;
+    _loop?.paused = true;
+    setState(() => _status = 'Watch event — Gemma is deciding (auto)…');
+    try {
+      final outcome = await _gemma.runUnifiedWatchCheck(
+        watchlist: _watchlist.value.toList()..sort(),
+        historyJson: _recentHistoryJson(),
+        mode: _promptMode,
+      );
+      if (!mounted || runId != _runId) return;
+      _lastTheftCheckAt = DateTime.now();
+      _lastTheftFired = outcome.toolName != 'none';
+      await dispatchUnifiedWatchOutcome(
+        toolName: outcome.toolName,
+        smsMessage: outcome.smsMessage,
+        email: outcome.email,
+        onSms: (message) async {
+          setState(() => _status = 'Gemma alert: $message');
+          _toast('🚨 $message');
+          final opened = await _alert.alert(message);
+          if (runId == _runId && !opened && mounted) {
+            _toast('SMS composer failed to open — message: $message');
+          }
+          return opened;
+        },
+        onEmail: ({required subject, required body}) async {
+          setState(() => _status = 'Gemma alert: $subject');
+          _toast('📧 $subject');
+          final opened = await _alert.alertEmail(subject: subject, body: body);
+          if (runId == _runId && !opened && mounted) {
+            _toast('Email composer failed to open — $subject');
+          }
+          return opened;
+        },
+        onNone: _noteSkip,
+      );
+    } finally {
+      _exitCheckBusy = false;
+      if (_narratorOn && _gemmaReady) {
+        unawaited(_gemma.startChat(mode: _promptMode).catchError((_) {}));
       }
       _loop?.paused = false;
     }
@@ -810,7 +872,17 @@ class _DemoScreenState extends State<DemoScreen> {
           checked: _narratorOn,
           child: const Text('Narrator briefs'),
         ),
+        CheckedPopupMenuItem(
+          value: 'short_prompt',
+          checked: _promptMode == PromptMode.short,
+          child: const Text('Short prompt (~40 tok tuned)'),
+        ),
         const PopupMenuDivider(),
+        CheckedPopupMenuItem(
+          value: 'auto',
+          checked: _watchMode == WatchMode.auto,
+          child: const Text('Auto watch (SMS / email / benign)'),
+        ),
         CheckedPopupMenuItem(
           value: 'monitoring',
           checked: _watchMode == WatchMode.monitoring,
@@ -915,6 +987,19 @@ class _DemoScreenState extends State<DemoScreen> {
         if (!_running && !_busy) setState(() => _mode = FeedMode.scripted);
       case 'narrator':
         setState(() => _narratorOn = !_narratorOn);
+      case 'short_prompt':
+        setState(() {
+          _promptMode = _promptMode == PromptMode.short
+              ? PromptMode.full
+              : PromptMode.short;
+          _narratorOn = _promptMode == PromptMode.short;
+          _gemma.promptMode = _promptMode;
+        });
+        if (_gemmaReady) {
+          unawaited(_gemma.startChat(mode: _promptMode).catchError((_) {}));
+        }
+      case 'auto':
+        setState(() => _watchMode = WatchMode.auto);
       case 'monitoring':
         setState(() => _watchMode = WatchMode.monitoring);
       case 'forgot':

@@ -87,4 +87,47 @@ void main() {
     expect(decision, isA<WatchForgot>());
     expect((decision as WatchForgot).leftBehind, ['cell phone']);
   });
+
+  test('dispatchUnifiedWatchOutcome routes send_sms, send_email, and benign none', () async {
+    final actions = <String>[];
+    await dispatchUnifiedWatchOutcome(
+      toolName: 'send_sms',
+      smsMessage: 'Phone taken at 0:12',
+      email: null,
+      onSms: (msg) async {
+        actions.add('sms:$msg');
+        return true;
+      },
+      onEmail: ({required subject, required body}) async {
+        actions.add('email:$subject');
+        return true;
+      },
+      onNone: (note) => actions.add('none:$note'),
+    );
+    await dispatchUnifiedWatchOutcome(
+      toolName: 'send_email',
+      smsMessage: null,
+      email: (subject: 'Left phone', body: 'Story'),
+      onSms: (msg) async => true,
+      onEmail: ({required subject, required body}) async {
+        actions.add('email:$subject:$body');
+        return true;
+      },
+      onNone: (note) => actions.add('none:$note'),
+    );
+    await dispatchUnifiedWatchOutcome(
+      toolName: 'none',
+      smsMessage: null,
+      email: null,
+      onSms: (msg) async => true,
+      onEmail: ({required subject, required body}) async => true,
+      onNone: (note) => actions.add('none:$note'),
+    );
+
+    expect(actions, [
+      'sms:Phone taken at 0:12',
+      'email:Left phone:Story',
+      'none:Gemma: normal activity — no alert needed.',
+    ]);
+  });
 }
