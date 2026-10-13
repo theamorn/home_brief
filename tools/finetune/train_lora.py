@@ -99,7 +99,48 @@ def train_and_merge(
     peft.import_utils.is_torchao_available = lambda: False
     peft.tuners.lora.torchao.is_torchao_available = lambda: False
 
-    dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float16
+    # Tesla T4 (compute capability 7.5) does not support cuBLAS bf16->fp32 GEMM
+    # used by TRL's chunked_logprob kernel, even though torch.cuda.is_bf16_supported()
+    # returns True via emulation. Only use bf16 on Ampere+ (cc >= 8.0).
+    has_native_bf16 = (
+        torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8
+    )
+    use_bf16 = has_native_bf16
+    use_fp16 = torch.cuda.is_available() and not has_native_bf16
+    dtype = (
+        torch.bfloat16
+        if use_bf16
+        else (torch.float16 if torch.cuda.is_available() else torch.float32)
+    )
+
+    try:
+        import trl.kernels.chunked_logprob as _clp  # type: ignore
+
+        def _safe_addmm_fp32(
+            acc: torch.Tensor, a: torch.Tensor, b: torch.Tensor
+        ) -> None:
+            try:
+                if a.dtype != b.dtype:
+                    a = a.to(b.dtype)
+                if (
+                    a.dtype == torch.bfloat16
+                    and a.is_cuda
+                    and torch.cuda.get_device_capability(a.device)[0] < 8
+                ):
+                    acc.add_(
+                        torch.matmul(
+                            a.to(torch.float16), b.to(torch.float16)
+                        ).to(acc.dtype)
+                    )
+                else:
+                    torch.addmm(acc, a, b, out_dtype=torch.float32, out=acc)
+            except RuntimeError:
+                acc.add_(torch.matmul(a.float(), b.float()).to(acc.dtype))
+
+        _clp._addmm_fp32 = _safe_addmm_fp32
+    except Exception:
+        pass
+
     tokenizer = AutoTokenizer.from_pretrained(base_model)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -123,7 +164,7 @@ def train_and_merge(
     target_modules = find_language_linear_modules(model, nn.Linear)
     print(
         f"[train_lora] Matched {len(target_modules)} torch.nn.Linear modules "
-        f"(first 3: {target_modules[:3]})"
+        f"(first 3: {target_modules[:3]}) | dtype={dtype}"
     )
 
     peft_config = LoraConfig(
@@ -184,9 +225,6 @@ def train_and_merge(
         if "mm_token_type_ids" in forward_params:
             batch["mm_token_type_ids"] = torch.zeros_like(input_ids)
         return batch
-
-    use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
-    use_fp16 = torch.cuda.is_available() and not use_bf16
 
     sft_sig = inspect.signature(SFTConfig.__init__).parameters
     sft_kwargs: dict[str, Any] = {
