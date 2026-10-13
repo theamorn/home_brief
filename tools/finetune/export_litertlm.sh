@@ -41,10 +41,40 @@ fi
 
 mkdir -p "$OUT_DIR"
 
-# shellcheck disable=SC2086
-litert-torch export_hf "$MODEL_SRC" \
-  --output_dir="$OUT_DIR" \
-  $FLAGS
+if ! command -v litert-torch >/dev/null 2>&1; then
+  echo "[export_litertlm] litert-torch not found on PATH; installing litert-torch-nightly..."
+  pip install -q -U --pre litert-torch-nightly || pip install -q -U litert-torch
+fi
+
+HELP_TEXT="$(litert-torch export_hf --help 2>&1 || true)"
+
+RUN_FLAGS="
+  --externalize_embedder
+  --jinja_chat_template_override=litert-community/gemma-4-E2B-it-litert-lm
+"
+
+if printf "%s" "$HELP_TEXT" | grep -q -- "--task"; then
+  RUN_FLAGS="$RUN_FLAGS --task=image_text_to_text"
+fi
+if printf "%s" "$HELP_TEXT" | grep -q -- "--quantization_recipe"; then
+  RUN_FLAGS="$RUN_FLAGS --quantization_recipe=dynamic_wi8_afp32"
+fi
+if printf "%s" "$HELP_TEXT" | grep -q -- "--bundle_litert_lm"; then
+  RUN_FLAGS="$RUN_FLAGS --bundle_litert_lm"
+fi
+
+if printf "%s" "$HELP_TEXT" | grep -q -- "--model"; then
+  # shellcheck disable=SC2086
+  litert-torch export_hf \
+    --model="$MODEL_SRC" \
+    --output_dir="$OUT_DIR" \
+    $RUN_FLAGS
+else
+  # shellcheck disable=SC2086
+  litert-torch export_hf "$MODEL_SRC" \
+    --output_dir="$OUT_DIR" \
+    $RUN_FLAGS
+fi
 
 BUNDLE="$(find "$OUT_DIR" -name '*.litertlm' | head -n 1)"
 if [ -n "$BUNDLE" ]; then

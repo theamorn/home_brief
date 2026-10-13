@@ -127,7 +127,11 @@ def splice_bundle_sections(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check-flags", nargs="*", help="Validate litert-torch flags")
+    parser.add_argument(
+        "--check-flags",
+        nargs=argparse.REMAINDER,
+        help="Validate litert-torch flags",
+    )
     parser.add_argument("--check-merged-dir", type=Path, help="Verify merged HF model dir")
     parser.add_argument("--inspect-bundle", type=Path, help="Inspect .litertlm bundle sections")
     parser.add_argument(
