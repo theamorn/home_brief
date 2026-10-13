@@ -52,3 +52,6 @@ run_demo.sh
 
 # Article draft — not part of the published repo
 two_pillar.txt
+
+# FVM Version Cache
+.fvm/

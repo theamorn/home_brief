@@ -402,11 +402,29 @@ class _DemoScreenState extends State<DemoScreen> {
     _loop?.paused = true;
     setState(() => _status = 'Watch event — Gemma is deciding (auto)…');
     try {
-      final outcome = await _gemma.runUnifiedWatchCheck(
+      final historyJson = _recentHistoryJson();
+      var outcome = await _gemma.runUnifiedWatchCheck(
         watchlist: _watchlist.value.toList()..sort(),
-        historyJson: _recentHistoryJson(),
+        historyJson: historyJson,
         mode: _promptMode,
       );
+      if (outcome.toolName == 'none' &&
+          leftBehind.isNotEmpty &&
+          taken.isEmpty) {
+        final fallbackMail = await _gemma.runForgotCheck(
+          leftBehind: leftBehind,
+          historyJson: historyJson,
+        );
+        if (fallbackMail != null) {
+          outcome = WatchAlertOutcome(
+            toolName: 'send_email',
+            email: fallbackMail,
+            ttft: outcome.ttft,
+            total: outcome.total,
+            fallbackFired: true,
+          );
+        }
+      }
       if (!mounted || runId != _runId) return;
       _lastTheftCheckAt = DateTime.now();
       _lastTheftFired = outcome.toolName != 'none';

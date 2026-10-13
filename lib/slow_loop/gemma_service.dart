@@ -214,15 +214,15 @@ Reply ONLY with single-line compact JSON, nothing else, no markdown:
 
 Example reply: {"brief":"Someone is reading at the table.","notable":false,"note":""}''';
 
-  /// Compact ~18-token narrator system prompt matched byte-for-byte with
+  /// Compact narrator system prompt matched byte-for-byte with
   /// `assets/prompts/prompt_contract.json` (`short_narrator_system`).
   static const shortNarratorSystemPrompt =
-      'Home brief narrator. Output compact JSON: {"brief":"...","notable":bool,"note":"..."}';
+      'Home brief narrator. Reply JSON only: {"brief":"<1 short sentence>","notable":false,"note":""} (set notable:true and note only if unusual).';
 
-  /// Compact ~26-token unified watch system prompt matched byte-for-byte with
+  /// Compact unified watch system prompt matched byte-for-byte with
   /// `assets/prompts/prompt_contract.json` (`short_watch_system`).
   static const shortWatchSystemPrompt =
-      'Home watch agent. Call send_sms if watched item taken, send_email if left behind on exit, or reply {"action":"none"} if benign.';
+      'Home watch agent. Reply JSON only: {"tool_call":{"name":"send_sms","arguments":{"message":"..."}}} if watched item removed, {"tool_call":{"name":"send_email","arguments":{"subject":"...","body":"..."}}} if watched item left behind when person left, or {"action":"none"} if benign.';
 
   /// The one tool the exit check exposes. Gemma decides *whether* to call it
   /// and writes the message itself — no alert copy is hardcoded anywhere.
@@ -303,7 +303,7 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
     // that isn't registered ("no inference engine can handle ModelFileType.task").
     // We ship only the LiteRT-LM engine, so declare the type explicitly.
     await FlutterGemma.installModel(
-      modelType: ModelType.gemmaIt,
+      modelType: ModelType.gemma4,
       fileType: ModelFileType.litertlm,
     ).fromFile(modelPath).install();
     _model = await FlutterGemma.getActiveModel(
@@ -423,8 +423,9 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
         : 'Watched item(s): $items. Camera event log: $historyJson. '
             'Decide whether to call send_sms (item taken), send_email '
             '(item left behind when person left), or take no action.';
-    final tools = activeMode == PromptMode.short
-        ? const [_smsToolShort, _emailToolShort]
+    final useJsonContract = activeMode == PromptMode.short;
+    final tools = useJsonContract
+        ? const <Tool>[]
         : const [_smsTool, _emailTool];
 
     _chat = null;
@@ -433,7 +434,7 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
       final chat = await model.createChat(
         systemInstruction: sys,
         tools: tools,
-        supportsFunctionCalls: true,
+        supportsFunctionCalls: !useJsonContract,
         modelType: ModelType.gemma4,
         toolChoice: ToolChoice.auto,
         temperature: 0.0,
@@ -505,12 +506,11 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
         : 'Watched item(s): $items. Camera event log: ${fixture.eventsJson}. '
             'Decide whether to call send_sms (item taken), send_email '
             '(item left behind when person left), or take no action.';
-    final toolSchemaJson = jsonEncode(
-      promptMode == PromptMode.short
-          ? [_smsToolShort.parameters, _emailToolShort.parameters]
-          : [_smsTool.parameters, _emailTool.parameters],
-    );
-    final split = estimateTokenSplit('$sys $toolSchemaJson', fixture.eventsJson);
+    final useJsonContract = promptMode == PromptMode.short && !forceToolChoice;
+    final framingText = useJsonContract
+        ? sys
+        : '$sys ${jsonEncode([_smsTool.parameters, _emailTool.parameters])}';
+    final split = estimateTokenSplit(framingText, fixture.eventsJson);
 
     if (model == null) {
       return AlertEvalResult(
@@ -530,13 +530,15 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
     _chat = null;
     final sw = Stopwatch()..start();
     try {
-      final tools = promptMode == PromptMode.short
-          ? const [_smsToolShort, _emailToolShort]
-          : const [_smsTool, _emailTool];
+      final tools = useJsonContract
+          ? const <Tool>[]
+          : (promptMode == PromptMode.short
+              ? const [_smsToolShort, _emailToolShort]
+              : const [_smsTool, _emailTool]);
       final chat = await model.createChat(
         systemInstruction: sys,
         tools: tools,
-        supportsFunctionCalls: true,
+        supportsFunctionCalls: !useJsonContract,
         modelType: ModelType.gemma4,
         toolChoice: forceToolChoice ? ToolChoice.required : ToolChoice.auto,
         temperature: 0.0,
@@ -781,9 +783,12 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
           finish(first.name, first.args);
         } else if (resp is TextResponse) {
           textBuf.write(resp.token);
-          final parsed = parseToolCallFromText(textBuf.toString());
+          final textNow = textBuf.toString();
+          final parsed = parseToolCallFromText(textNow);
           if (parsed != null) {
             finish(parsed.toolName, parsed.args);
+          } else if (isActionNoneJson(textNow)) {
+            finish(null, null);
           }
         }
       },
@@ -957,4 +962,19 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
     }
   } catch (_) {}
   return null;
+}
+
+/// Returns true as soon as [text] contains a complete `{"action":"none"}` JSON
+/// object so `_awaitAnyToolCall` can stop generation immediately.
+bool isActionNoneJson(String text) {
+  final start = text.indexOf('{');
+  final end = text.lastIndexOf('}');
+  if (start < 0 || end <= start) return false;
+  try {
+    final decoded = jsonDecode(text.substring(start, end + 1));
+    if (decoded is Map<String, dynamic> && decoded['action'] == 'none') {
+      return true;
+    }
+  } catch (_) {}
+  return false;
 }
