@@ -87,6 +87,22 @@ def __getattr__(name):
     (core_dir / "__init__.py").write_text(stub_code)
     (core_dir / "image_gen_model.py").write_text(stub_code)
     print("[export_litertlm] Created missing image_gen stub at", core_dir)
+
+ao_spec = importlib.util.find_spec("torchao")
+if ao_spec and ao_spec.origin:
+    ao_dir = Path(ao_spec.origin).parent
+    for init_rel in ("__init__.py", "quantization/__init__.py"):
+        init_p = ao_dir / init_rel
+        if init_p.exists():
+            raw = init_p.read_text()
+            if "# patched_for_colab_torch" not in raw:
+                indented = "\n".join("    " + line for line in raw.splitlines())
+                init_p.write_text(
+                    "# patched_for_colab_torch\ntry:\n"
+                    + indented
+                    + "\nexcept Exception:\n    pass\n"
+                )
+                print("[export_litertlm] Guarded", init_p)
 PYEOF
 
 # Create a 32 GB file-backed mmap pool (/content/mmap_swap.bin) and register a
