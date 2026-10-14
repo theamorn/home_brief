@@ -43,7 +43,7 @@ mkdir -p "$OUT_DIR"
 
 if ! command -v litert-torch >/dev/null 2>&1; then
   echo "[export_litertlm] litert-torch not found on PATH; installing litert-torch-nightly..."
-  pip install -q -U --pre litert-torch-nightly || pip install -q -U litert-torch
+  pip install -q -U litert-torch litert-lm
   pip install -q -U "typing-extensions>=4.15.0"
 fi
 
