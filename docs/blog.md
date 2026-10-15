@@ -1,4 +1,6 @@
-# I Turned a Feature Off Because My On-Device Model Was Too Slow. So I Fine-Tuned Gemma 4 E2B.
+# How to Fine-Tune Gemma 4 for Real-Time On-Device AI (And When a Short Prompt Is Enough)
+
+*From synthetic JSON datasets and LoRA training to `.litertlm` `int4` quantization and apples-to-apples Android GPU benchmarks.*
 
 In my previous post on building **Home Brief**—an on-device home monitoring assistant running **YOLO + MoveNet** in a 30 FPS **Fast Loop** and **Gemma 4 E2B** in an event-driven **Slow Loop**—there was an uncomfortable footnote in the `README`:
 
