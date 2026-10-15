@@ -156,21 +156,29 @@ class _DemoScreenState extends State<DemoScreen> {
   Future<void> _loadModel() async {
     setState(() {
       _busy = true;
+      _gemmaReady = false;
       _status = 'Loading Gemma…';
     });
+    _resultsSub?.cancel();
+    _resultsSub = null;
+    _loop?.dispose();
+    _loop = null;
     try {
+      final path = _pathController.text.trim();
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_prefsPathKey, _pathController.text.trim());
+      await prefs.setString(_prefsPathKey, path);
+      _gemma.promptMode = _promptMode;
       await _gemma.load(
-        modelPath: _pathController.text.trim(),
+        modelPath: path,
         useGpu: true,
         maxTokens: 2048,
       );
+      final label = path.contains('tuned') ? 'Fine-tuned Gemma' : 'Normal Gemma';
       setState(() {
         _gemmaReady = true;
         _status = _running
-            ? 'Gemma loaded — briefs will start on the next events.'
-            : 'Gemma loaded. Pick a mode and press Start.';
+            ? '$label loaded — briefs will start on the next events.'
+            : '$label loaded (${_promptMode.name} prompt). Pick a mode and press Start.';
       });
       // If a feed is already running, wire the slow loop in now.
       if (_running) await _ensureLoop();
@@ -659,41 +667,79 @@ class _DemoScreenState extends State<DemoScreen> {
   Future<void> _showLoadModelDialog(BuildContext context) async {
     await showDialog<void>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Load Gemma'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: _pathController,
-              decoration: const InputDecoration(
-                labelText: 'Model path (.litertlm on device)',
-                border: OutlineInputBorder(),
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) {
+          final currentPath = _pathController.text.trim();
+          final isStock = currentPath == DemoConfig.stockGemmaModelPath;
+          final isTuned = currentPath == DemoConfig.tunedGemmaModelPath;
+          return AlertDialog(
+            title: const Text('Select & Load Gemma'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    ChoiceChip(
+                      label: const Text('Normal Gemma (Stock)'),
+                      selected: isStock,
+                      onSelected: (_) {
+                        setState(() {
+                          _pathController.text = DemoConfig.stockGemmaModelPath;
+                          _promptMode = PromptMode.full;
+                        });
+                        setDialogState(() {});
+                      },
+                    ),
+                    ChoiceChip(
+                      label: const Text('Fine-Tuned Gemma (LoRA)'),
+                      selected: isTuned,
+                      onSelected: (_) {
+                        setState(() {
+                          _pathController.text = DemoConfig.tunedGemmaModelPath;
+                          _promptMode = PromptMode.short;
+                        });
+                        setDialogState(() {});
+                      },
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: _pathController,
+                  onChanged: (_) => setDialogState(() {}),
+                  decoration: const InputDecoration(
+                    labelText: 'Model path (.litertlm on device)',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  'Prompt mode: ${_promptMode == PromptMode.short ? 'Short (~40 tok student contract)' : 'Full (~1000 tok stock)'}. '
+                  'Loads in the background — the camera keeps running.',
+                  style: const TextStyle(fontSize: 12),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: const Text('Close'),
               ),
-            ),
-            const SizedBox(height: 8),
-            const Text(
-              'Loads in the background — the camera keeps running. '
-              'Briefs appear once it finishes.',
-              style: TextStyle(fontSize: 12),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('Close'),
-          ),
-          FilledButton(
-            onPressed: _gemmaReady
-                ? null
-                : () {
-                    Navigator.pop(dialogContext);
-                    _loadModel(); // fire-and-forget; status shows in the bar
-                  },
-            child: Text(_gemmaReady ? 'Loaded' : 'Load'),
-          ),
-        ],
+              FilledButton(
+                onPressed: _busy
+                    ? null
+                    : () {
+                        Navigator.pop(dialogContext);
+                        _loadModel(); // fire-and-forget; status shows in the bar
+                      },
+                child: Text(_gemmaReady ? 'Reload / Switch' : 'Load'),
+              ),
+            ],
+          );
+        },
       ),
     );
   }
@@ -929,12 +975,12 @@ class _DemoScreenState extends State<DemoScreen> {
         ),
         PopupMenuItem(
           value: 'gemma',
-          enabled: !_busy && !_gemmaReady,
+          enabled: !_busy,
           child: _menuRow(
             _gemmaReady
-                ? Icons.check_circle
+                ? Icons.swap_horiz
                 : Icons.download_for_offline_outlined,
-            _gemmaReady ? 'Gemma loaded' : 'Load Gemma…',
+            _gemmaReady ? 'Switch / Reload Gemma…' : 'Load Gemma…',
           ),
         ),
         const PopupMenuDivider(),

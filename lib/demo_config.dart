@@ -20,10 +20,18 @@ class DemoConfig {
   static const String alertEmail =
       String.fromEnvironment('ALERT_EMAIL', defaultValue: '');
 
+  /// Stock (unmodified) Gemma 4 E2B bundle path on device (Model A).
+  static const String stockGemmaModelPath =
+      '/data/local/tmp/gemma-4-e2b.litertlm';
+
+  /// LoRA fine-tuned Gemma 4 E2B bundle path on device (Model C).
+  static const String tunedGemmaModelPath =
+      '/data/local/tmp/gemma-4-e2b-tuned.litertlm';
+
   /// On-device path of the Gemma .litertlm bundle (push it with
   /// `adb push gemma-4-e2b.litertlm /data/local/tmp/`). Editable in-app too.
   static const String gemmaModelPath = String.fromEnvironment(
     'GEMMA_MODEL_PATH',
-    defaultValue: '/data/local/tmp/gemma-4-e2b.litertlm',
+    defaultValue: stockGemmaModelPath,
   );
 }
