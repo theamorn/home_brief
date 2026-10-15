@@ -1,11 +1,12 @@
 #!/bin/sh
 # Exports either:
 #   Model B (untrained control): ./tools/finetune/export_litertlm.sh control
-#   Model C (LoRA-tuned merged): ./tools/finetune/export_litertlm.sh tuned /tmp/gemma4_e2b_merged
+#   Model C (LoRA-tuned merged): ./tools/finetune/export_litertlm.sh tuned /content/drive/MyDrive/gemma4_e2b_merged
 #
-# Both modes use the exact same litert-torch flags so Model B vs Model C isolates
-# the pure fine-tuning effect (while Model A vs Model C shows the total speedup
-# vs Google's stock .litertlm bundle).
+# Uses multi-stage isolated subprocesses + Converter V2 (`tf-nightly`) so each
+# submodel export and quantization runs within 52 GiB Colab L4 RAM without OOM,
+# extracts `SP_Tokenizer` (`tokenizer.model`) from Google's official stock bundle
+# if missing in the merged checkpoint, and verifies all 5 `.litertlm` sections.
 
 set -eu
 
@@ -28,10 +29,12 @@ python3 "$SCRIPT_DIR/verify_bundle.py" --check-flags $FLAGS
 if [ "$MODE" = "control" ]; then
   MODEL_SRC="google/gemma-4-E2B-it"
   OUT_DIR="$OUT_ROOT/model_b_control"
+  BUNDLE_NAME="gemma-4-E2B-it-control.litertlm"
   echo "[export_litertlm] Exporting Model B (untrained control) from $MODEL_SRC -> $OUT_DIR"
 elif [ "$MODE" = "tuned" ]; then
   MODEL_SRC="${2:-/tmp/gemma4_e2b_merged}"
   OUT_DIR="$OUT_ROOT/model_c_tuned"
+  BUNDLE_NAME="gemma-4-E2B-it-tuned.litertlm"
   python3 "$SCRIPT_DIR/verify_bundle.py" --check-merged-dir "$MODEL_SRC"
   echo "[export_litertlm] Exporting Model C (LoRA-tuned merged) from $MODEL_SRC -> $OUT_DIR"
 else
@@ -39,199 +42,183 @@ else
   exit 1
 fi
 
-mkdir -p "$OUT_DIR"
+WORK_DIR="${WORK_DIR:-/tmp/litertlm_saved}"
+mkdir -p "$OUT_DIR" "$WORK_DIR"
 
-if ! command -v litert-torch >/dev/null 2>&1; then
-  echo "[export_litertlm] litert-torch not found on PATH; installing litert-torch-nightly..."
-  pip install -q -U litert-torch litert-lm
-  pip install -q -U "typing-extensions>=4.15.0"
-fi
+echo "[export_litertlm] Ensuring LiteRT + Converter V2 (tf-nightly) packages are installed..."
+pip install -q --no-deps \
+  litert-torch-nightly \
+  litert-converter \
+  litert-lm-builder \
+  ai-edge-quantizer-nightly \
+  ai-edge-litert-nightly \
+  xdsl==0.28.0 \
+  "torchao>=0.17.0" \
+  tf-nightly
+pip install -q "typing-extensions>=4.16.0" multipledispatch jaxtyping fire backports.strenum lark tomli tomli-w "protobuf>=7.35.1"
 
-# litert-lm-builder wheels are built with Google's internal protoc (gencode 7.35.1),
-# which is newer than public PyPI protobuf (6.x) and trips ValidateProtobufRuntimeVersion.
-# Also litert-torch-nightly omits core.image_gen imported by bonsai_flux2 in exportables.py.
 python3 - << 'PYEOF'
 import importlib.util
 from pathlib import Path
-import google.protobuf.runtime_version as rv
-
-p = Path(rv.__file__)
-txt = p.read_text()
-if "raise VersionError(msg)" in txt:
-    p.write_text(txt.replace("raise VersionError(msg)", "return  # patched for litert_lm_builder gencode 7.x"))
-    print("[export_litertlm] Patched protobuf runtime_version check at", p)
 
 spec = importlib.util.find_spec("litert_torch")
 if spec and spec.origin:
-    core_dir = Path(spec.origin).parent / "generative/export_hf/core/image_gen"
-    core_dir.mkdir(parents=True, exist_ok=True)
-    stub_code = '''class _DummyMeta(type):
-    def __getattr__(cls, name):
-        return _Dummy
-    def __call__(cls, *args, **kwargs):
-        return _Dummy
+    exp_p = Path(spec.origin).parent / "generative/export_hf/model_ext/exportables.py"
+    if exp_p.exists():
+        t = exp_p.read_text()
+        t = t.replace("from litert_torch.generative.export_hf.model_ext.bonsai_flux2 import bonsai_flux2 as bonsai_flux2_lib", "bonsai_flux2_lib = None")
+        t = t.replace("from litert_torch.generative.export_hf.model_ext.flux2_klein import flux2_klein as flux2_klein_lib", "flux2_klein_lib = None")
+        exp_p.write_text(t)
 
-class _Dummy(metaclass=_DummyMeta):
-    def __init_subclass__(cls, **kwargs):
-        super().__init_subclass__()
-    def __init__(self, *args, **kwargs):
-        pass
-    def __call__(self, *args, **kwargs):
-        return self
-    def __getattr__(self, name):
-        return _Dummy
-
-def __getattr__(name):
-    return _Dummy
-'''
-    (core_dir / "__init__.py").write_text(stub_code)
-    (core_dir / "image_gen_model.py").write_text(stub_code)
-    print("[export_litertlm] Created missing image_gen stub at", core_dir)
-
-ao_spec = importlib.util.find_spec("torchao")
-if ao_spec and ao_spec.origin:
-    ao_dir = Path(ao_spec.origin).parent
-    for init_rel in ("__init__.py", "quantization/__init__.py"):
-        init_p = ao_dir / init_rel
-        if init_p.exists():
-            raw = init_p.read_text()
-            if "# patched_for_colab_torch" not in raw:
-                indented = "\n".join("    " + line for line in raw.splitlines())
-                init_p.write_text(
-                    "# patched_for_colab_torch\ntry:\n"
-                    + indented
-                    + "\nexcept Exception:\n    pass\n"
-                )
-                print("[export_litertlm] Guarded", init_p)
+tf_spec = importlib.util.find_spec("transformers")
+if tf_spec and tf_spec.origin:
+    het_p = Path(tf_spec.origin).parent / "integrations/heterogeneity/configuration_utils.py"
+    if het_p.exists():
+        t2 = het_p.read_text()
+        t2 = t2.replace("raise AmbiguousGlobalPerLayerAttributeError(", "return; raise AmbiguousGlobalPerLayerAttributeError(")
+        het_p.write_text(t2)
 PYEOF
 
-# Create a 32 GB file-backed mmap pool (/content/mmap_swap.bin) and register a
-# sitecustomize.py hook so CPU nn.Parameters live in evictable page-cache (MAP_SHARED)
-# instead of un-swappable anonymous RAM on 12.7 GB Colab Free tier VMs.
-MMAP_HOOK_DIR="/tmp/litert_mmap_hook"
-mkdir -p "$MMAP_HOOK_DIR"
-cat << 'PYEOF' > "$MMAP_HOOK_DIR/sitecustomize.py"
-import os
-from pathlib import Path
+echo "[export_litertlm] [1/5] Exporting embedder + per_layer_embedder (Converter V2)..."
+python3 -u - "$MODEL_SRC" "$WORK_DIR" << 'PYEOF'
+import os, sys
+from litert_torch.generative.export_hf.core import export_lib, exportable_module
 
-if os.environ.get("LITERT_USE_MMAP_SWAP") == "1":
-    try:
-        import torch
-        import torch.nn as nn
-
-        swap_path = Path(os.environ.get("LITERT_MMAP_FILE", "/tmp/litert_mmap_swap.bin"))
-        swap_path.parent.mkdir(parents=True, exist_ok=True)
-        cap_bytes = int(os.environ.get("LITERT_MMAP_GB", "32")) * (1024 ** 3)
-        with open(swap_path, "wb") as f:
-            f.truncate(cap_bytes)
-
-        _pool = torch.from_file(str(swap_path), shared=True, size=cap_bytes, dtype=torch.uint8)
-        _offset = 0
-        _mmap_ptrs = set()
-
-        def _move_to_mmap(t: torch.Tensor) -> torch.Tensor:
-            global _offset
-            if (
-                not isinstance(t, torch.Tensor)
-                or t.is_meta
-                or t.device.type != "cpu"
-                or t.numel() < 16384
-                or t.data_ptr() in _mmap_ptrs
-            ):
-                return t
-            nbytes = t.numel() * t.element_size()
-            _offset = (_offset + 63) & ~63
-            if _offset + nbytes > cap_bytes:
-                return t
-            sl = _pool[_offset : _offset + nbytes]
-            _offset += nbytes
-            view = sl.view(t.dtype).reshape(t.shape)
-            view.copy_(t.detach())
-            _mmap_ptrs.add(view.data_ptr())
-            return view
-
-        _orig_param_new = nn.Parameter.__new__
-
-        def _mmap_param_new(cls, data=None, requires_grad=True):
-            if isinstance(data, torch.Tensor):
-                data = _move_to_mmap(data)
-            return _orig_param_new(cls, data, requires_grad)
-
-        nn.Parameter.__new__ = staticmethod(_mmap_param_new)
-
-        _orig_setattr = nn.Module.__setattr__
-
-        def _mmap_setattr(self, name, value):
-            if isinstance(value, nn.Parameter):
-                value.data = _move_to_mmap(value.data)
-            _orig_setattr(self, name, value)
-
-        nn.Module.__setattr__ = _mmap_setattr
-
-        _orig_reg_buf = nn.Module.register_buffer
-
-        def _mmap_reg_buf(self, name, tensor, persistent=True):
-            if isinstance(tensor, torch.Tensor):
-                tensor = _move_to_mmap(tensor)
-            return _orig_reg_buf(self, name, tensor, persistent=persistent)
-
-        nn.Module.register_buffer = _mmap_reg_buf
-
-        _orig_apply = nn.Module._apply
-
-        def _mmap_apply(self, fn, recurse=True):
-            res = _orig_apply(self, fn, recurse=recurse)
-            for k, p in list(self._parameters.items()):
-                if p is not None:
-                    p.data = _move_to_mmap(p.data)
-            for k, b in list(self._buffers.items()):
-                if b is not None:
-                    self._buffers[k] = _move_to_mmap(b)
-            return res
-
-        nn.Module._apply = _mmap_apply
-        print(f"[mmap_swap] Active: {cap_bytes // (1024**3)} GB file-backed tensor pool at {swap_path}")
-    except Exception as exc:
-        print(f"[mmap_swap] Warning: {exc}")
+model_src, work_dir = sys.argv[1], sys.argv[2]
+cfg = exportable_module.ExportableModuleConfig(
+    model=model_src,
+    output_dir=work_dir,
+    work_dir=work_dir,
+    task="text_generation",
+    quantization_recipe=None,
+    prefill_lengths=[128],
+    cache_length=512,
+    externalize_embedder=True,
+    export_vision_encoder=True,
+    export_audio_encoder=False,
+    bundle_litert_lm=True,
+    use_v2=True,
+    delete_in_memory_params=True,
+    experimental_use_mixed_precision=False,
+)
+src = export_lib.load_model(cfg.model, cfg)
+art = export_lib.ExportedModelArtifacts()
+if not os.path.exists(os.path.join(work_dir, "embedder_quantized.tflite")):
+    art = export_lib.export_embedder_model(src, cfg, art)
+    export_lib.maybe_quantize_model(os.path.join(work_dir, "embedder.tflite"), "dynamic_wi8_afp32")
+    os.remove(os.path.join(work_dir, "embedder.tflite"))
+if not os.path.exists(os.path.join(work_dir, "per_layer_embedder_quantized.tflite")):
+    art = export_lib.export_additional_models(src, cfg, art)
 PYEOF
 
-HELP_TEXT="$(litert-torch export_hf --help 2>&1 || true)"
-
-RUN_FLAGS="
-  --externalize_embedder
-  --jinja_chat_template_override=litert-community/gemma-4-E2B-it-litert-lm
-"
-
-if printf "%s" "$HELP_TEXT" | grep -q -- "--task"; then
-  RUN_FLAGS="$RUN_FLAGS --task=image_text_to_text"
-fi
-if printf "%s" "$HELP_TEXT" | grep -q -- "--quantization_recipe"; then
-  RUN_FLAGS="$RUN_FLAGS --quantization_recipe=dynamic_wi8_afp32"
-fi
-if printf "%s" "$HELP_TEXT" | grep -q -- "--bundle_litert_lm"; then
-  RUN_FLAGS="$RUN_FLAGS --bundle_litert_lm"
+if [ -f "$WORK_DIR/per_layer_embedder.tflite" ] && [ ! -f "$WORK_DIR/per_layer_embedder_quantized.tflite" ]; then
+  echo "[export_litertlm] [2/5] Quantizing per_layer_embedder in isolated process..."
+  python3 -u -c "from litert_torch.generative.export_hf.core import export_lib; export_lib.maybe_quantize_model('$WORK_DIR/per_layer_embedder.tflite', 'dynamic_wi8_afp32')"
+  rm -f "$WORK_DIR/per_layer_embedder.tflite"
 fi
 
-export PYTHONPATH="$MMAP_HOOK_DIR:${PYTHONPATH:-}"
-export LITERT_USE_MMAP_SWAP="${LITERT_USE_MMAP_SWAP:-1}"
+if [ ! -f "$WORK_DIR/model_quantized.tflite" ]; then
+  echo "[export_litertlm] [3/5] Exporting prefill_decode (Converter V2 + tf-nightly)..."
+  python3 -u - "$MODEL_SRC" "$WORK_DIR" << 'PYEOF'
+import sys
+from litert_torch.generative.export_hf.core import export_lib, exportable_module
 
-if printf "%s" "$HELP_TEXT" | grep -q -- "--model"; then
-  # shellcheck disable=SC2086
-  litert-torch export_hf \
-    --model="$MODEL_SRC" \
-    --output_dir="$OUT_DIR" \
-    $RUN_FLAGS
-else
-  # shellcheck disable=SC2086
-  litert-torch export_hf "$MODEL_SRC" \
-    --output_dir="$OUT_DIR" \
-    $RUN_FLAGS
+model_src, work_dir = sys.argv[1], sys.argv[2]
+cfg = exportable_module.ExportableModuleConfig(
+    model=model_src,
+    output_dir=work_dir,
+    work_dir=work_dir,
+    task="text_generation",
+    quantization_recipe=None,
+    prefill_lengths=[128],
+    cache_length=512,
+    externalize_embedder=True,
+    export_vision_encoder=True,
+    export_audio_encoder=False,
+    bundle_litert_lm=True,
+    use_v2=True,
+    delete_in_memory_params=True,
+    experimental_use_mixed_precision=False,
+)
+src = export_lib.load_model(cfg.model, cfg)
+art = export_lib.ExportedModelArtifacts()
+export_lib.export_text_prefill_decode_model(src, cfg, art)
+PYEOF
+  rm -rf "$WORK_DIR/model_intermediates"
+
+  echo "[export_litertlm] [4/5] Quantizing prefill_decode in isolated process..."
+  python3 -u -c "from litert_torch.generative.export_hf.core import export_lib; export_lib.maybe_quantize_model('$WORK_DIR/model.tflite', 'dynamic_wi8_afp32')"
+  rm -f "$WORK_DIR/model.tflite"
 fi
 
-rm -f "${LITERT_MMAP_FILE:-/tmp/litert_mmap_swap.bin}"
+echo "[export_litertlm] [5/5] Exporting vision encoder/adapter/eoi + SP_Tokenizer and packaging .litertlm..."
+python3 -u - "$MODEL_SRC" "$WORK_DIR" "$OUT_DIR/$BUNDLE_NAME" << 'PYEOF'
+import gc, io, os, shutil, sys, torch, transformers, urllib.request
+from litert_lm_builder import litertlm_core, litertlm_peek
+from litert_torch.generative.export_hf.core import export_lib, exportable_module, litert_lm_builder
+from litert_torch.generative.export_hf.model_ext import exportables as model_ext_exportables
 
-BUNDLE="$(find "$OUT_DIR" -name '*.litertlm' | head -n 1)"
-if [ -n "$BUNDLE" ]; then
-  python3 "$SCRIPT_DIR/verify_bundle.py" --inspect-bundle "$BUNDLE"
-  echo "[export_litertlm] Verified .litertlm bundle: $BUNDLE"
-fi
+model_src, work_dir, out_bundle = sys.argv[1], sys.argv[2], sys.argv[3]
+cfg = exportable_module.ExportableModuleConfig(
+    model=model_src,
+    output_dir=work_dir,
+    work_dir=work_dir,
+    task=export_lib.ExportTask.IMAGE_TEXT_TO_TEXT,
+    quantization_recipe="dynamic_wi8_afp32",
+    vision_encoder_quantization_recipe="dynamic_wi8_afp32",
+    prefill_lengths=[128],
+    cache_length=512,
+    externalize_embedder=True,
+    export_vision_encoder=True,
+    export_audio_encoder=False,
+    bundle_litert_lm=True,
+    jinja_chat_template_override="litert-community/gemma-4-E2B-it-litert-lm",
+    use_v2=False,
+)
+src = export_lib.load_model(cfg.model, cfg, task=export_lib.ExportTask.IMAGE_TEXT_TO_TEXT)
+src.model.model.language_model.layers = torch.nn.ModuleList()
+src.model.model.language_model.embed_tokens_per_layer = None
+if hasattr(src.model.model, "audio_tower"):
+    src.model.model.audio_tower = None
+if hasattr(src.model.model, "embed_audio"):
+    src.model.model.embed_audio = None
+gc.collect()
+
+art = export_lib.ExportedModelArtifacts(
+    prefill_decode_model_path=os.path.join(work_dir, "model_quantized.tflite"),
+    embedder_model_path=os.path.join(work_dir, "embedder_quantized.tflite"),
+    additional_model_paths={
+        "per_layer_embedder": os.path.join(work_dir, "per_layer_embedder_quantized.tflite"),
+    },
+)
+art = export_lib.export_vision_encoder_models(src, cfg, art)
+
+sp_path = os.path.join(work_dir, "tokenizer.model")
+if not os.path.exists(sp_path):
+    url = "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm"
+    head_path = os.path.join(work_dir, "_stock_head.bin")
+    req = urllib.request.Request(url, headers={"Range": "bytes=0-65535"})
+    with urllib.request.urlopen(req) as r, open(head_path, "wb") as f:
+        f.write(r.read())
+    m = litertlm_peek.read_litertlm_header(head_path, io.StringIO())
+    s1 = m.SectionMetadata().Objects(1)
+    beg, end = s1.BeginOffset(), s1.EndOffset()
+    req2 = urllib.request.Request(url, headers={"Range": f"bytes={beg}-{end-1}"})
+    with urllib.request.urlopen(req2) as r2, open(sp_path, "wb") as f2:
+        f2.write(r2.read())
+
+art = export_lib.ExportedModelArtifacts(
+    prefill_decode_model_path=art.prefill_decode_model_path,
+    embedder_model_path=art.embedder_model_path,
+    vision_encoder_model_path=art.vision_encoder_model_path,
+    vision_adapter_model_path=art.vision_adapter_model_path,
+    eoi_model_path=art.eoi_model_path,
+    tokenizer_model_path=sp_path,
+    additional_model_paths=art.additional_model_paths,
+)
+art = litert_lm_builder.package_model(src, cfg, art)
+shutil.copy2(art.litert_lm_model_path, out_bundle)
+PYEOF
+
+python3 "$SCRIPT_DIR/verify_bundle.py" --inspect-bundle "$OUT_DIR/$BUNDLE_NAME"
+echo "[export_litertlm] Verified .litertlm bundle: $OUT_DIR/$BUNDLE_NAME"

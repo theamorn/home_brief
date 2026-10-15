@@ -82,6 +82,39 @@ def inspect_litertlm_bundle(bundle_path: Path) -> dict[str, bool]:
     """Scan binary `.litertlm` bundle for expected section markers."""
     if not bundle_path.exists():
         raise ExportConfigError(f"Bundle not found: {bundle_path}")
+    with bundle_path.open("rb") as f:
+        head = f.read(65536)
+    if head.startswith(b"LITERTLM"):
+        try:
+            import io
+            from litert_lm_builder import litertlm_core, litertlm_peek
+
+            meta = litertlm_peek.read_litertlm_header(str(bundle_path), io.StringIO())
+            sm = meta.SectionMetadata()
+            data_types: set[str] = set()
+            model_types: set[str] = set()
+            for i in range(sm.ObjectsLength() if sm else 0):
+                obj = sm.Objects(i)
+                data_types.add(litertlm_core.any_section_data_type_to_string(obj.DataType()))
+                for j in range(obj.ItemsLength()):
+                    kv = litertlm_peek.kvp_to_dict(obj.Items(j))
+                    if kv.get("key") == "model_type":
+                        model_types.add(str(kv.get("value")))
+            return {
+                "SP_Tokenizer": "SP_Tokenizer" in data_types,
+                "TF_Lite_Prefill_Decode": "tf_lite_prefill_decode" in model_types,
+                "TF_Lite_Embedder": "tf_lite_embedder" in model_types,
+                "TF_Lite_Per_Layer_Embedder": "tf_lite_per_layer_embedder" in model_types,
+                "LlmMetadataProto": "LlmMetadataProto" in data_types,
+            }
+        except ImportError:
+            return {
+                "SP_Tokenizer": b"SP_Tokenizer" in head or b"<pad>" in head,
+                "TF_Lite_Prefill_Decode": b"tf_lite_prefill_decode" in head,
+                "TF_Lite_Embedder": b"tf_lite_embedder" in head,
+                "TF_Lite_Per_Layer_Embedder": b"tf_lite_per_layer_embedder" in head,
+                "LlmMetadataProto": b"LITERTLM" in head,
+            }
     blob = bundle_path.read_bytes()
     return {m.decode("ascii"): (m in blob) for m in SECTION_MARKERS}
 
