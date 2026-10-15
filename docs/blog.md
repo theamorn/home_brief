@@ -103,15 +103,22 @@ In the Narrator Suite, the app maintains a persistent conversation (`reuseSessio
 
 Unlike the persistent narrator, every watch alert opens a **fresh session** and pays the full system-prompt prefill every time.
 
-| Model | Prompt Mode | Framing Tokens | Alert p50 TTFT | Alert p50 Total | Benign False-Fires (4) | Positive Recall (8) |
+| Model | Prompt Mode (Runtime Instructions) | Framing Tokens | Alert p50 TTFT | Alert p50 Total | Benign False-Fires (4) | Positive Recall (8) |
 |---|---|---:|---:|---:|---:|---:|
-| **Normal Gemma (`2.40 GiB` `int4`)** | `PromptMode.full` (Native FST Tools) | 183 tok | ~1.30s | ~3.50s | **4/4 (100% false-fire)** | **6/8 (75%)** |
-| **Normal Gemma (`2.40 GiB` `int4`)** | `PromptMode.short` (JSON Contract) | **70 tok (-62%)** | 0.80s | 1.18s | **1/4 (25% false-fire)** | 3/8 (38%) |
-| **Fine-Tuned Gemma (`2.54 GiB` `int4`)** | `PromptMode.short` (JSON Contract) | **70 tok (-62%)** | **0.77s** | **1.13s (3.1× faster)** | **0/4 (0% false-fire)** | 0/8 *(see Lesson #4 below)* |
+| **Normal Gemma (`2.40 GiB` `int4`)** | `PromptMode.full` (Long Prompt + Native FST Tools) | 183 tok | ~1.30s | ~3.50s | **4/4 (100% false-fire)** | **6/8 (75%)** |
+| **Normal Gemma (`2.40 GiB` `int4`)** | `PromptMode.short` (Short Prompt + JSON Contract) | **70 tok (-62%)** | 0.80s | 1.18s | **1/4 (25% false-fire)** | 3/8 (38%) |
+| **Fine-Tuned Gemma (`2.54 GiB` `int4`)** | `PromptMode.short` (Short Prompt + JSON Contract) | **70 tok (-62%)** | **0.77s** | **1.13s (3.1× faster)** | **0/4 (0% false-fire)** | 0/8 *(see Lesson #5 below)* |
+
+> **Wait — why is `google/gemma-4-E2B-it` `9.6 GB` on HuggingFace, `2.40 GiB` in Stock `.litertlm`, and `2.54 GiB` in Fine-Tuned `.litertlm`?**
+> All three are the **exact same 2B model architecture (`Gemma 4 E2B-it`)**:
+> - **`9.6 GB` (`google/gemma-4-E2B-it` on HuggingFace):** Uncompressed 16-bit floating-point (`bf16`) weights required for PyTorch LoRA training on Colab.
+> - **`2.40 GiB` (`gemma-4-e2b.litertlm` — Normal Gemma on phone):** Google's pre-converted 4-bit (`int4`) `.litertlm` bundle.
+> - **`2.54 GiB` (`gemma-4-e2b-tuned.litertlm` — Fine-Tuned Gemma on phone):** Our LoRA-merged checkpoint exported to 4-bit (`int4`, `gemma4_mixed48`) via open-source `litert-torch`. Fine-tuning adds **zero parameters** (`W_merged = W_base + ΔW`); the tiny `0.14 GiB` (`5.8%`) difference is purely because open-source `litert-torch` (`v1.7.0`) materializes `lm_head` (`~200 MB`) inside `prefill_decode` rather than sharing the externalized `embedder` buffer.
+> - And **`PromptMode.full` vs. `PromptMode.short`** is **not** a different model size—it is the toggle in the Flutter app that switches between the **Long Prompt (`136–183` tokens)** and the **Short Prompt (`35–70` tokens)** at runtime.
 
 ---
 
-## 4. Four Engineering Lessons from Fine-Tuning an On-Device 2B Model
+## 4. Five Engineering Lessons from Fine-Tuning an On-Device 2B Model
 
 ### Lesson 1: Know Where Your Latency Lives (Persistent KV Cache vs. Fresh Session)
 It is easy to claim "fine-tuning made my model faster," but the hardware numbers show *why* and *where* speed actually changes:
@@ -125,19 +132,30 @@ Every slow-loop turn has two token budgets:
 
 Payload tokens are the sensor data—they **cannot** be trained away. Tracking `estimateTokenSplit()` (`framing` vs `payload`) in our harness made the theoretical latency floor visible immediately.
 
-### Lesson 3: At Equal `int4` Precision and Equal Short Prompts, Fine-Tuned Gemma Beats Stock Gemma on Every Metric
-When we put **Normal Gemma (`2.40 GiB` `int4`)** and **Fine-Tuned Gemma (`2.54 GiB` `int4`)** head-to-head on the exact same compact student prompt (`PromptMode.short`):
-- **Cold Warm-up TTFT:** `0.84s` (Normal) → **`0.72s` (Fine-Tuned, `-14%`)**
-- **Steady-State p50 TTFT:** `0.31s` (Normal) → **`0.25s` (Fine-Tuned, `-19%`)**
-- **Steady-State p50 `toJson`:** `1.55s` (Normal) → **`1.47s` (Fine-Tuned, `-5%`)**
-- **Alert Eval p50 Total:** `1.18s` (Normal) → **`1.13s` (Fine-Tuned)**
-- **Benign False-Fires:** `25%` (`1/4` on Normal `short`, `100%` on Normal `full`) → **`0%` (`0/4` on Fine-Tuned)**
+### Lesson 3: The Surprising Baseline — `Normal Gemma + Short Prompt` Gets 85% of the Speedup for Free
+Because we ran a full **2×2 comparison** (`{Normal Gemma, Fine-Tuned Gemma} × {Long Prompt, Short Prompt}`), we discovered something a simple before/after test would have hidden:
+- Simply switching **Normal Gemma (`2.40 GiB` `int4`)** to `PromptMode.short` (and dropping the C++ FST tool grammar) cut Alert latency from **`~3.50s` → `1.18s`**, cut Cold Narrator TTFT from **`1.27s` → `0.84s`**, maintained **`100%` valid JSON**, and even reduced benign false-fires from **`4/4` (`100%`) → `1/4` (`25%`)**!
+- Why? Because a 2B model executes the exact same matrix multiplications per token whether its weights are stock or fine-tuned. **Prompt length and grammar compilation drive prefill speed.**
 
-### Lesson 4: Why Small Models Over-Predict Constant Targets (and How to Fix It)
-Our most valuable finding came from the 12-fixture Alert Eval table.
+### Lesson 4: Where `Normal Gemma + Short Prompt` and `Fine-Tuned Gemma + Short Prompt` Actually Differ
+If `Normal Gemma + PromptMode.short` is almost as fast (`1.55s` vs `1.47s` on Narrator, `1.18s` vs `1.13s` on Alerts), what does fine-tuning actually buy you when you delete 74% of the prompt?
+
+| Dimension on `PromptMode.short` | Normal Gemma (`2.40 GiB` `int4`) | Fine-Tuned Gemma (`2.54 GiB` `int4`) | Why They Differ |
+|---|---|---|---|
+| **Cold Warm-up TTFT** | `0.84s` | **`0.72s (-14%)`** | Fine-tuned weights lock onto the `ready` warm-up token faster |
+| **Steady-State Narrator (`p50 TTFT / toJson`)** | `0.31s / 1.55s` | **`0.25s / 1.47s`** | Fine-tuned model emits tighter, shorter JSON strings |
+| **Alert Turnaround (`p50 TTFT / Total`)** | `0.80s / 1.18s` | **`0.77s / 1.13s`** | Both bypass the 278,612-state C++ FST tool grammar |
+| **Benign False-Fires (`4` hard negatives)** | `25% (1/4)` *(vs `100%` in `full`)* | **`0% (0/4)`** | Fine-tuned model learned when to stay silent (`{"action":"none"}`) |
+| **Domain Rules (`note` format / `notable` rules)** | Has to guess (rules deleted from prompt) | Learned in weights | Short prompt alone doesn't specify `"0:16 — item taken"` formatting |
+| **Multi-turn Narrator Phrasing** | Rich natural-language sentences (`"A person entered and a backpack appeared..."`) | Overly terse on turns 1–5 (`"New events received"`) | Our `train.jsonl` trained on single-turn prompts, while the app reuses a multi-turn KV-cached session |
+
+Look at the last row of that table: **Normal Gemma actually wrote better multi-turn narrative sentences on `PromptMode.short` than our first fine-tune**, because our synthetic training examples in `train.jsonl` were formatted as **single-turn** conversations (`system → user → assistant`), whereas the live Narrator in the app runs as a **multi-turn KV-cached** conversation (`turn 0 → turn 1 → turn 2...`).
+
+### Lesson 5: Why Small Models Over-Predict Constant Targets (and How to Fix It)
+Our second training bug showed up in the 12-fixture Alert Eval table.
 While **Fine-Tuned Gemma** completely cured Stock Gemma's `100%` false-fire problem on benign activity (**`0/4` false-fires**), our first LoRA checkpoint went to the opposite extreme on zero-shot positive alerts: it predicted `{"action":"none"}` on all 12 fixtures (`0/8` positive recall).
 
-Inspecting the training pipeline revealed two subtle bugs that every small-model fine-tuner should watch out for:
+Inspecting the training pipeline revealed two root causes:
 1. **Unmasked prompt tokens in the causal LM loss:**
    In standard `SFTTrainer` collators, setting `labels = input_ids.clone()` computes cross-entropy loss across the *entire* sequence—including the repeated system and user prompt tokens before `<|turn>model\n`. Because the prompt is 70+ tokens and the assistant output is only 6–35 tokens, ~80% of the gradient went toward memorizing the prompt rather than the decision boundary.
 2. **Exact-sequence frequency vs. class frequency:**
@@ -149,15 +167,15 @@ We fixed both in [`tools/finetune/train_lora.py`](tools/finetune/train_lora.py) 
 
 ## Summary Table
 
-| Metric | Normal Gemma (`PromptMode.full`, Before) | Fine-Tuned Gemma (`PromptMode.short`, `int4`, After) | Improvement |
-|---|---:|---:|---:|
-| **Bundle Size (`.litertlm`)** | `2.40 GiB` (`int4`) | **`2.54 GiB` (`int4` `gemma4_mixed48`)** | Same `int4` class |
-| **Narrator Framing Tokens** | `136 tok` | **`35 tok`** | **`-74%`** |
-| **Narrator Cold Warm-up TTFT** | `1.27s` | **`0.72s`** | **`-43%`** |
-| **Narrator Steady-State p50 TTFT** | `0.18s` (`0.31s` on `short`) | **`0.25s`** | **`-19%` vs Stock `short`** |
-| **Narrator Steady-State p50 `toJson`** | `1.18s` (`1.55s` on `short`) | **`1.47s`** | **`-5%` vs Stock `short`** |
-| **Narrator JSON Validity** | `100% (5/5)` | **`100% (5/5)`** | **`100%` parity** |
-| **Watch Alert Framing Tokens** | `183 tok` + C++ FST Tools | **`70 tok` (JSON Contract)** | **`-62%`** |
-| **Watch Alert p50 Turnaround** | `~3.50s` | **`1.13s`** | **`3.1× faster`** |
-| **Benign False-Fire Rate (4 fixtures)** | `100% (4/4)` | **`0% (0/4)`** | **Eliminated false-fires** |
-| **Default App Configuration** | Narrator `OFF`, Manual Watch Split | **Narrator `ON`, Unified `WatchMode.auto`** | Shipped |
+| Metric | Normal Gemma (`PromptMode.full`, Before) | Normal Gemma (`PromptMode.short`) | Fine-Tuned Gemma (`PromptMode.short`, `int4`) | Total Improvement |
+|---|---:|---:|---:|---:|
+| **Bundle Size (`.litertlm`)** | `2.40 GiB` (`int4`) | `2.40 GiB` (`int4`) | **`2.54 GiB` (`int4` `gemma4_mixed48`)** | Same `int4` class |
+| **Narrator Framing Tokens** | `136 tok` | **`35 tok`** | **`35 tok`** | **`-74%`** |
+| **Narrator Cold Warm-up TTFT** | `1.27s` | `0.84s` | **`0.72s`** | **`-43%`** |
+| **Narrator Steady-State p50 TTFT** | `0.18s` | `0.31s` | **`0.25s`** | **`-19%` vs Stock `short`** |
+| **Narrator Steady-State p50 `toJson`** | `1.18s` | `1.55s` | **`1.47s`** | **`-5%` vs Stock `short`** |
+| **Narrator JSON Validity** | `100% (5/5)` | `100% (5/5)` | **`100% (5/5)`** | **`100%` parity** |
+| **Watch Alert Framing Tokens** | `183 tok` + C++ FST Tools | **`70 tok` (JSON Contract)** | **`70 tok` (JSON Contract)** | **`-62%`** |
+| **Watch Alert p50 Turnaround** | `~3.50s` | `1.18s` | **`1.13s`** | **`3.1× faster`** |
+| **Benign False-Fire Rate (4 fixtures)** | `100% (4/4)` | `25% (1/4)` | **`0% (0/4)`** | **Eliminated false-fires** |
+| **Default App Configuration** | Narrator `OFF`, Manual Watch Split | — | **Narrator `ON`, Unified `WatchMode.auto`** | Shipped |
