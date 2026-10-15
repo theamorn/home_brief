@@ -13,10 +13,12 @@ set -eu
 MODE="${1:-control}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 OUT_ROOT="${OUT_ROOT:-/tmp/litertlm_out}"
+WORK_DIR="${WORK_DIR:-/tmp/litertlm_saved}"
+QUANT_RECIPE="${QUANT_RECIPE:-dynamic_wi4_afp32}"
 
 FLAGS="
   --task=image_text_to_text
-  --quantization_recipe=dynamic_wi8_afp32
+  --quantization_recipe=$QUANT_RECIPE
   --externalize_embedder
   --jinja_chat_template_override=litert-community/gemma-4-E2B-it-litert-lm
   --bundle_litert_lm
@@ -42,7 +44,6 @@ else
   exit 1
 fi
 
-WORK_DIR="${WORK_DIR:-/tmp/litertlm_saved}"
 mkdir -p "$OUT_DIR" "$WORK_DIR"
 
 echo "[export_litertlm] Ensuring LiteRT + Converter V2 (tf-nightly) packages are installed..."
@@ -80,11 +81,11 @@ if tf_spec and tf_spec.origin:
 PYEOF
 
 echo "[export_litertlm] [1/5] Exporting embedder + per_layer_embedder (Converter V2)..."
-python3 -u - "$MODEL_SRC" "$WORK_DIR" << 'PYEOF'
+python3 -u - "$MODEL_SRC" "$WORK_DIR" "$QUANT_RECIPE" << 'PYEOF'
 import os, sys
 from litert_torch.generative.export_hf.core import export_lib, exportable_module
 
-model_src, work_dir = sys.argv[1], sys.argv[2]
+model_src, work_dir, quant_recipe = sys.argv[1], sys.argv[2], sys.argv[3]
 cfg = exportable_module.ExportableModuleConfig(
     model=model_src,
     output_dir=work_dir,
@@ -105,15 +106,15 @@ src = export_lib.load_model(cfg.model, cfg)
 art = export_lib.ExportedModelArtifacts()
 if not os.path.exists(os.path.join(work_dir, "embedder_quantized.tflite")):
     art = export_lib.export_embedder_model(src, cfg, art)
-    export_lib.maybe_quantize_model(os.path.join(work_dir, "embedder.tflite"), "dynamic_wi8_afp32")
+    export_lib.maybe_quantize_model(os.path.join(work_dir, "embedder.tflite"), quant_recipe)
     os.remove(os.path.join(work_dir, "embedder.tflite"))
 if not os.path.exists(os.path.join(work_dir, "per_layer_embedder_quantized.tflite")):
     art = export_lib.export_additional_models(src, cfg, art)
 PYEOF
 
 if [ -f "$WORK_DIR/per_layer_embedder.tflite" ] && [ ! -f "$WORK_DIR/per_layer_embedder_quantized.tflite" ]; then
-  echo "[export_litertlm] [2/5] Quantizing per_layer_embedder in isolated process..."
-  python3 -u -c "from litert_torch.generative.export_hf.core import export_lib; export_lib.maybe_quantize_model('$WORK_DIR/per_layer_embedder.tflite', 'dynamic_wi8_afp32')"
+  echo "[export_litertlm] [2/5] Quantizing per_layer_embedder ($QUANT_RECIPE) in isolated process..."
+  python3 -u -c "from litert_torch.generative.export_hf.core import export_lib; export_lib.maybe_quantize_model('$WORK_DIR/per_layer_embedder.tflite', '$QUANT_RECIPE')"
   rm -f "$WORK_DIR/per_layer_embedder.tflite"
 fi
 
@@ -146,8 +147,8 @@ export_lib.export_text_prefill_decode_model(src, cfg, art)
 PYEOF
   rm -rf "$WORK_DIR/model_intermediates"
 
-  echo "[export_litertlm] [4/5] Quantizing prefill_decode in isolated process..."
-  python3 -u -c "from litert_torch.generative.export_hf.core import export_lib; export_lib.maybe_quantize_model('$WORK_DIR/model.tflite', 'dynamic_wi8_afp32')"
+  echo "[export_litertlm] [4/5] Quantizing prefill_decode ($QUANT_RECIPE) in isolated process..."
+  python3 -u -c "from litert_torch.generative.export_hf.core import export_lib; export_lib.maybe_quantize_model('$WORK_DIR/model.tflite', '$QUANT_RECIPE')"
   rm -f "$WORK_DIR/model.tflite"
 fi
 

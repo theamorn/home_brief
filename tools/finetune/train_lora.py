@@ -194,6 +194,10 @@ def train_and_merge(
     remove_cols = list(raw_dataset["train"].column_names)
     dataset = raw_dataset.map(_to_text, remove_columns=remove_cols)
 
+    model_turn_ids: list[int] = tokenizer.encode(
+        "<|turn>model\n", add_special_tokens=False
+    )
+
     def gemma4_data_collator(features: list[dict[str, Any]]) -> dict[str, Any]:
         pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
         id_tensors = [
@@ -212,6 +216,17 @@ def train_and_merge(
         )
         labels = input_ids.clone()
         labels[attention_mask == 0] = -100
+        # Mask system + user prompt tokens up to and including `<|turn>model\n`
+        # so causal LM loss is computed strictly on the assistant JSON output.
+        pat_len = len(model_turn_ids)
+        if pat_len > 0:
+            pat = torch.tensor(model_turn_ids, dtype=torch.long)
+            for row_idx in range(input_ids.size(0)):
+                row = input_ids[row_idx]
+                for pos in range(row.size(0) - pat_len + 1):
+                    if torch.equal(row[pos : pos + pat_len], pat):
+                        labels[row_idx, : pos + pat_len] = -100
+                        break
         batch: dict[str, Any] = {
             "input_ids": input_ids,
             "attention_mask": attention_mask,

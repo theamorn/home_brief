@@ -47,6 +47,14 @@ TABLETOP_LABELS: tuple[str, ...] = (
 
 ZONES: tuple[str, ...] = ("left", "center", "right")
 SCENARIOS: tuple[str, ...] = ("routine", "theft", "forgot", "benign_eventful")
+WATCH_SCENARIOS: tuple[str, ...] = (
+    "theft",
+    "forgot",
+    "routine",
+    "theft",
+    "forgot",
+    "benign_eventful",
+)
 
 
 def _fmt_ts(seconds: int) -> str:
@@ -110,10 +118,14 @@ def generate_episode(rng: random.Random, scenario: str) -> dict[str, Any]:
         brief = f"Someone grabbed the {target_item} from the table."
 
     elif scenario == "forgot":
-        step(1, 2, "person entered")
-        step(1, 3, f"{target_item} appeared")
-        appeared_ts = events[-1]["t"]
-        if rng.random() < 0.7:
+        if rng.random() < 0.5:
+            step(1, 2, "person entered")
+            step(1, 3, f"{target_item} appeared")
+        else:
+            step(1, 2, f"{target_item} appeared")
+            step(1, 3, "person entered")
+        sat_down = rng.random() < 0.65
+        if sat_down:
             step(1, 3, "person sat")
         if rng.random() < 0.6:
             step(2, 5, f"person holding {target_item}")
@@ -121,7 +133,8 @@ def generate_episode(rng: random.Random, scenario: str) -> dict[str, Any]:
             step(1, 3, f"{distractor} appeared")
             step(2, 4, f"person holding {distractor}")
             step(2, 4, f"{distractor} removed")
-        step(2, 5, "person stood up")
+        if sat_down or rng.random() < 0.35:
+            step(2, 5, "person stood up")
         step(1, 3, "person left")
         left_ts = events[-1]["t"]
         expected_tool = "send_email"
@@ -282,8 +295,12 @@ def _generate_split(
     idx = 0
     while len(rows) < count:
         rng = random.Random(seed_base + idx)
-        scenario = SCENARIOS[idx % len(SCENARIOS)]
         task = "narrator" if (idx // len(SCENARIOS)) % 2 == 0 else "watch"
+        scenario = (
+            SCENARIOS[idx % len(SCENARIOS)]
+            if task == "narrator"
+            else WATCH_SCENARIOS[idx % len(WATCH_SCENARIOS)]
+        )
         idx += 1
 
         episode = generate_episode(rng, scenario)
