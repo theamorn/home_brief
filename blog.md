@@ -179,3 +179,14 @@ We fixed both in [`tools/finetune/train_lora.py`](tools/finetune/train_lora.py) 
 | **Watch Alert p50 Turnaround** | `~3.50s` | `1.18s` | **`1.13s`** | **`3.1× faster`** |
 | **Benign False-Fire Rate (4 fixtures)** | `100% (4/4)` | `25% (1/4)` | **`0% (0/4)`** | **Eliminated false-fires** |
 | **Default App Configuration** | Narrator `OFF`, Manual Watch Split | — | **Narrator `ON`, Unified `WatchMode.auto`** | Shipped |
+
+---
+
+## The Bottom-Line Decision Rule
+
+If you are building an on-device agent with a 2B model and wondering whether fine-tuning is worth the conversion pain, our hardware numbers boil down to two rules:
+
+1. **Want speed right now? → Use `PromptMode.short` (and drop native FST tool schemas).**
+   Even on Stock **Normal Gemma (`2.40 GiB` `int4`)**, shrinking the prompt (`136 → 35` narrator tokens, `183 → 70` watch tokens) and replacing the 278,612-state C++ FST tool grammar with a plain JSON contract delivers **~85% of the latency win immediately** (`~3.50s → 1.18s` on alerts, `1.27s → 0.84s` cold TTFT) at **zero training cost**.
+2. **Want behavioral consistency, strict domain formatting, and better accuracy? → Fine-tune it (`PromptMode.short` + LoRA).**
+   When you strip 74% of the instructions out of a prompt, a stock 2B model has to **guess** the rules you deleted (like when an action is benign vs. notable, or how to format domain-specific fields). Fine-tuning bakes those deleted rules directly into the weights—pushing benign false-fires down to **`0%` (`0/4`)**, locking in your exact output conventions, and shaving an extra **5%–19%** off latency (`0.72s` cold TTFT, `0.25s` steady-state TTFT, `1.47s` decode).
