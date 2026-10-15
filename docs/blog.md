@@ -154,6 +154,23 @@ What we removed and why it works:
 1. No verbose JSON Schema boilerplate (183 tokens → 70 tokens): Instead of sending nested JSON Schema definitions (type: object, properties, required, and long parameter descriptions), we show the exact 3 JSON output templates in a single sentence.
 2. No C++ FST Grammar compilation tax: When you register native Tool objects (supportsFunctionCalls: true) in flutter_gemma, the LiteRT-LM C++ engine compiles a massive 278,612-state Finite-State Transducer (FST) grammar rulebook on the phone before generating the reply—and biases the model toward calling a tool even when nothing bad happened. Switching to the 70-token plain JSON contract in PromptMode.short skips that C++ tool-grammar step completely, cutting alert time from ~3.50 seconds down to 1.13–1.18 seconds!
 
+#### Wait—What Is the Benefit of PromptMode.full, and If We Fine-Tune the Model, Do We Need a Prompt at All?
+
+You might wonder: if PromptMode.short is all about speed, what was the benefit of PromptMode.full in the first place? And if we fine-tune those rules inside the model, why do we still send a 35-token prompt instead of zero prompt?
+
+1. What is the benefit of PromptMode.full? (Rule accuracy on an untrained model)
+Think of Stock Normal Gemma as a smart new employee on their very first day who has never seen your app before. PromptMode.full is the 2-page training manual you hand them on Day 1:
+- It explains what the input data is ("A camera's object and pose detectors send you JSON arrays...").
+- It explains the detailed business rules for every field—for example, in PromptMode.full, we explicitly tell Gemma that the note field must be a "short log entry including the time, else empty string", and we give a full Example reply.
+When you take Stock Normal Gemma and strip away PromptMode.full (switching to PromptMode.short), Stock Gemma still gets the outer JSON keys right (brief, notable, note), but it loses the detailed rules you deleted—for example, it has to guess whether to include the timestamp in the note field, or when to stay quiet on a borderline camera movement.
+
+2. If we fine-tune those rules into the model, could we use NO prompt at all (0 tokens)?
+Yes—almost!
+- When you can use ZERO prompt (0 tokens): If your model only ever does ONE single job in your entire app (for example, only Live Narrator, never Watch Alerts), you can train it on raw camera events ([{"t":"0:02","e":"person entered"}]) with 0 system prompt tokens, and it will automatically reply with {"brief":...} every time!
+- Why we still send a tiny prompt in Home Brief (Two Reasons):
+  First, one model is doing two different jobs ("Mode Switcher") plus dynamic variables: in Home Brief, the exact same Gemma 4 model acts as both the Live Narrator and the Watch Alert agent, AND it needs to know which item the user tapped to watch right now (for example, Watched: cell phone, laptop). If we sent zero prompt and only passed [{"t":"0:02","e":"person entered"}], the model would not know whether you want a Narrator summary or a Watch Alert, or which item is being watched!
+  Second, for a fair benchmark against Stock Gemma: for our fine-tuned model alone, we could have shrunk the prompt all the way down to a 3-token trigger tag like "Narrator:" or "Watch: cell phone". We kept the 35-token / 70-token PromptMode.short so that Stock Normal Gemma (which has not been fine-tuned) could still see the JSON keys in our side-by-side comparison!
+
 ### Step 2: Training and Exporting in Google Colab
 In Google Colab (using a single L4 GPU), the pipeline runs in three stages:
 1. Load google/gemma-4-E2B-it (9.6 GB in 16-bit bf16) from HuggingFace and train a rank-16 LoRA adapter for 3 epochs on our 800 JSON examples (~8 minutes).
