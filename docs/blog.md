@@ -35,16 +35,15 @@ I am not a data engineer or a machine-learning researcher, so before touching an
 - Decode (measured as toJson): The "typing" phase. Once the first token appears, the model writes the JSON reply one token at a time. On a phone, typing speed is limited by how fast mobile RAM can feed the model's weights into the GPU for each new word.
 - KV Cache (Key-Value Cache): The model's short-term memory inside an open chat session. If you keep the chat session open, Gemma remembers the system instructions it read on Turn 0 so it doesn't have to re-read them on Turn 1, Turn 2, and Turn 3.
 - LoRA Fine-Tuning (Low-Rank Adaptation): Retraining all 2 billion numbers inside Gemma 4 from scratch would require expensive cloud servers. Instead, LoRA freezes the original Gemma 4 model and trains a tiny "adapter" layer on top—like sticking a small post-it note of new habits onto the model. Once training finishes in Google Colab, we merge that post-it note back into the original numbers (W_merged = W_base + ΔW). That means a fine-tuned model has zero extra parameters and the exact same structure as the stock model.
-- Quantization (bf16 vs. int8 vs. int4): Shrinking the precision of the 2 billion numbers ("weights") inside Gemma's brain so the model fits on a phone.
+- Quantization (bf16 vs. int4): Shrinking the precision of the 2 billion numbers ("weights") inside Gemma's brain so a 9.6 GB cloud model fits into ~2.5 GB on a phone.
 
-#### Deep Dive: Quantization (bf16 vs. int8 vs. int4) — What Is the Benefit of bf16, and What Do We Lose in int4?
+#### Deep Dive: Quantization (bf16 vs. int4) — What Is the Benefit of bf16, and What Do We Lose in int4?
 
-Think of Gemma's brain as a spreadsheet of 2 billion decimal numbers. Quantization is simply how many digits of precision we keep for each number—like measuring with a laser micrometer (bf16), a millimeter ruler (int8), or a coarse ruler with only 16 marks (int4).
+Think of Gemma's brain as a spreadsheet of 2 billion decimal numbers. Quantization is simply how many digits of precision we keep for each number—like measuring with a high-precision digital caliper (bf16) versus a simple pocket ruler with 16 marks (int4).
 
 Here is a concrete example. Suppose one weight inside Gemma's brain has the exact value 0.142857:
-- bf16 (Brain Float 16 — 16 bits per number, 65,536 possible values): Stores the number as a high-precision decimal like 0.1426. Across 2 billion weights, the model takes 9.6 GB of disk space.
-- int8 (8-bit Integer — 8 bits per number, 256 possible buckets from -128 to +127): Rounds that decimal to the nearest of 256 marks on a ruler—for example, 0.141. The file shrinks in half to 4.88 GiB.
-- int4 (4-bit Integer — 4 bits per number, only 16 possible buckets from -8 to +7): Rounds that decimal to the nearest of just 16 coarse steps on a ruler—for example, 0.15. The file shrinks by 75% down to ~2.40–2.54 GiB.
+- bf16 (Brain Float 16 — 16 bits per number, 65,536 possible values): Stores the number as a fine-grained decimal like 0.1426. Across 2 billion weights, the model takes 9.6 GB of disk space.
+- int4 (4-bit Integer — 4 bits per number, only 16 possible buckets from -8 to +7): Rounds that decimal to the nearest of just 16 coarse steps on a ruler—for example, 0.15. Across 2 billion weights, the file shrinks by 75% down to ~2.40–2.54 GiB.
 
 Why do we need bf16 at all? What is the benefit of bf16 over int4?
 1. You need bf16 to train (learn): When you fine-tune a model in Google Colab, the model learns by making tiny adjustments to its weights after each example—say, nudging 0.1426 up by +0.0003 to become 0.1429. Over hundreds of steps, those tiny +0.0003 nudges add up to new knowledge. If you tried to train directly on an int4 ruler (where the marks are spaced 0.10 apart, like 0.10, 0.20, 0.30), a tiny +0.0003 nudge would simply round back down to 0.10 every single time, and the model would learn nothing! That is why we must load and merge our model in 16-bit bf16 (9.6 GB) in Google Colab first.
@@ -52,8 +51,7 @@ Why do we need bf16 at all? What is the benefit of bf16 over int4?
 
 What do we lose when we compress bf16 down to int4 for the phone?
 - What we lose (Precision / "Quantization Noise"): Rounding 2 billion numbers onto a 16-step ruler introduces small rounding errors. If you ask an int4 model to write a complex essay, do tricky math, or guess vague instructions from a tiny prompt, it has slightly less nuance than the 9.6 GB bf16 cloud model.
-- What we gain (Fits in Phone RAM + 4× Faster Memory Bandwidth): A 9.6 GB bf16 model won't even load on most phones, and a 4.88 GiB int8 model takes 2.84 seconds to type a reply because mobile RAM has to haul twice as many bytes into the GPU for every word. Compressing to int4 (~2.5 GiB) cuts memory traffic in half, doubling typing speed to 1.47 seconds!
-- How Google's gemma4_mixed48 recipe gives us the best of both worlds: Instead of blindly crushing every layer to 4-bit, Google's gemma4_mixed48 recipe compresses 90% of the heavy layers to int4 (for speed and small file size) while keeping the most sensitive per-layer projection layers in int8 (so we don't lose JSON accuracy).
+- What we gain (Fits in Phone RAM + 4× Faster Memory Bandwidth): A 9.6 GB bf16 model won't even fit in RAM on most phones, and on a mobile GPU, typing speed (decode) is limited by how fast RAM can feed weights into the GPU for each new word. Compressing from 16-bit (bf16) down to 4-bit (int4, ~2.5 GiB) shrinks memory traffic by 4×, letting the phone type out full JSON replies in ~1.1 to 1.5 seconds!
 
 ### Step 1: Generating the Dataset from Our Own App Code
 Usually, fine-tuning is painful because you have to collect thousands of examples. But in Home Brief, Gemma never reads random text from the user. It only reads the JSON output of our camera differ (EventDiffer in lib/fast_loop/event_differ.dart), which can only emit 12 short phrases:
@@ -159,14 +157,14 @@ What we removed and why it works:
 ### Step 2: Training and Exporting in Google Colab
 In Google Colab (using a single L4 GPU), the pipeline runs in three stages:
 1. Load google/gemma-4-E2B-it (9.6 GB in 16-bit bf16) from HuggingFace and train a rank-16 LoRA adapter for 3 epochs on our 800 JSON examples (~8 minutes).
-2. Merge the LoRA adapter back into the base model (merge_and_unload()).
-3. Convert the merged PyTorch model into a single Android .litertlm bundle quantized to 4-bit (int4, gemma4_mixed48) so it matches the 2.40 GB Stock Gemma 4 E2B model on the phone.
+2. Merge the LoRA adapter back into the base model (merge_and_unload()) so the fine-tuned model adds 0 extra parameters.
+3. Convert the merged PyTorch model into a single Android .litertlm bundle quantized to 4-bit (int4, 2.54 GiB) so it matches the 2.40 GiB Stock Gemma 4 E2B model on the phone.
 
 ---
 
 ## 3. What I Found Out After Trying to Fine-Tune Gemma 4 from HuggingFace
 
-Tutorials make fine-tuning look like a 20-line script. In reality, taking Gemma 4 from HuggingFace to an Android phone taught me four major lessons I never expected:
+Tutorials make fine-tuning look like a 20-line script. In reality, taking Gemma 4 from HuggingFace to an Android phone taught me three major lessons I never expected:
 
 ### Finding 1: Training in Colab Took 10 Minutes—Converting to Android .litertlm Took 6 Bug Fixes
 The LoRA training itself was fast, but Gemma 4 E2B has a brand-new architecture, and converting a HuggingFace checkpoint into a working Android GPU .litertlm bundle hit six undocumented roadblocks (which we automated in tools/finetune/export_litertlm.sh and tools/finetune/verify_bundle.py):
@@ -175,17 +173,9 @@ The LoRA training itself was fast, but Gemma 4 E2B has a brand-new architecture,
 3. Passing --experimental_lightweight_conversion saves Colab RAM, but silently breaks OpenCL GPU acceleration on Android. Instead, we used Converter V2 (tf-nightly) and ran each submodel conversion in a separate subprocess so Colab's 52 GB RAM never ran out.
 4. Gemma 4 E2B uses Per-Layer Embeddings (PLE)—a massive lookup table (tf_lite_per_layer_embedder) that feeds extra vocabulary data into every layer. You must pass --externalize_embedder or the bundle breaks.
 5. HuggingFace's default Gemma 4 chat template uses Python .get() calls that crash LiteRT-LM's C++ engine on Android, and transformers 5.x omits the raw SentencePiece tokenizer.model file unless you bundle it explicitly.
-6. You must quantize all three internal submodels (embedder, per_layer_embedder, and prefill_decode) together from the same checkpoint using Google's gemma4_mixed48 recipe.
+6. You must quantize all three internal submodels (embedder, per_layer_embedder, and prefill_decode) together from the same checkpoint to int4 so the final bundle is ~2.54 GiB and runs at full GPU speed.
 
-### Finding 2: Why My First Export Was 4.88 GB (Twice as Large and Half as Fast)
-When I first exported my fine-tuned model using standard 8-bit quantization (dynamic_wi8_afp32), the resulting .litertlm file was 4.88 GiB—double the size of Google's 2.40 GiB stock model!
-When I tested that 4.88 GiB int8 model on my phone, it started up fast (0.78s), but typing out the full JSON took 2.84 seconds (compared to ~1.5 seconds on the 2.40 GiB stock model).
-Why? Because on a phone, typing speed (decode) is bottlenecked by memory bandwidth: for every single word Gemma types, the phone has to haul the model's weights from RAM into the GPU. An 8-bit model moves twice as many bytes per word as a 4-bit model.
-Once we switched our Colab export to Google's gemma4_mixed48 (int4) recipe, our fine-tuned bundle dropped to 2.54 GiB, and typing speed immediately doubled (from 2.84s down to 1.47s)!
-
-(Note: Fine-tuning itself adds 0 bytes to the model. The tiny 0.14 GiB difference between Google's 2.40 GiB stock file and our 2.54 GiB int4 file is simply how the open-source litert-torch converter packages the output vocabulary layer.)
-
-### Finding 3: The Plot Twist — Normal Gemma + Short Prompt Gave 85% of the Speedup for Free!
+### Finding 2: The Plot Twist — Normal Gemma + Short Prompt Gave 85% of the Speedup for Free!
 Before testing my fine-tuned model, I tested what happens if I simply give the Short Prompt (PromptMode.short, 35–70 tokens, plain JSON output instead of native C++ tool declarations) to Stock Normal Gemma (2.40 GiB int4).
 To my surprise:
 - Alert turnaround on Stock Normal Gemma dropped from ~3.50s all the way down to 1.18s!
@@ -195,7 +185,7 @@ To my surprise:
 Why did Normal Gemma speed up so much without any fine-tuning?
 Because in the original 3.50-second alert path, over 2 seconds was spent reading a long 183-token prompt and compiling a 278,612-state C++ Finite-State Transducer (FST) grammar for native tool calling. Simply shortening the prompt and asking for plain JSON text gave us 85% of the speed improvement for free.
 
-### Finding 4: Training Data Traps (Why Small Models Get Stuck or Too Brief)
+### Finding 3: Training Data Traps (Why Small Models Get Stuck or Too Brief)
 Testing the fine-tuned model on real phone scenarios exposed two training-data traps that synthetic benchmarks usually hide:
 1. Single-turn training vs. Multi-turn chat: Our training file (train.jsonl) taught the model using single-turn examples (1 prompt → 1 JSON reply). Because the live Narrator in the app reuses an open multi-turn chat session (Turn 1 → Turn 2 → Turn 3), the fine-tuned model became overly brief on later turns ("New events received"), whereas Stock Normal Gemma wrote fuller natural-language sentences.
 2. Grading the question instead of the answer (Loss Masking): In our first training run, 50% of watch examples had the exact same harmless target string ({"action":"none"}), and the trainer calculated loss across the prompt tokens as well as the answer tokens. That made the model overly cautious on zero-shot test alerts. Masking the prompt tokens (labels = -100 so the trainer only grades the JSON answer) and balancing the three alert classes 1:1:1 (send_sms, send_email, none) in tools/finetune/train_lora.py and tools/finetune/generate_dataset.py fixed the training pipeline, while our on-device WatchRouter (lib/slow_loop/watch_router.dart) ensures real theft/forgot alerts never drop.
@@ -206,7 +196,7 @@ Testing the fine-tuned model on real phone scenarios exposed two training-data t
 
 All numbers below were measured on the same physical Android phone (CPH2499, Android 16, GPU backend, --release build) using the in-app 2×2 benchmark harness:
 - Normal Gemma (Model A — Stock): /data/local/tmp/gemma-4-e2b.litertlm (2.40 GiB, int4)
-- Fine-Tuned Gemma (Model C — LoRA): /data/local/tmp/gemma-4-e2b-tuned.litertlm (2.54 GiB, int4 gemma4_mixed48)
+- Fine-Tuned Gemma (Model C — LoRA): /data/local/tmp/gemma-4-e2b-tuned.litertlm (2.54 GiB, int4)
 
 ### Table 1: Continuous Narrator Suite (5-Turn Open Chat Session with KV Cache)
 
@@ -259,4 +249,4 @@ Fine-tuning bakes those deleted rules directly into the model's weights:
 
 In short:
 - Want quick speed? Use PromptMode.short on Stock Gemma 4.
-- Want strict consistency and better accuracy without a long prompt? Fine-tune it—just make sure your training examples match your multi-turn chat format and that you export to int4 (gemma4_mixed48)!
+- Want strict consistency and better accuracy without a long prompt? Fine-tune it—just make sure your training examples match your multi-turn chat format and that you export to int4!
