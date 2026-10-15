@@ -14,7 +14,7 @@ MODE="${1:-control}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 OUT_ROOT="${OUT_ROOT:-/tmp/litertlm_out}"
 WORK_DIR="${WORK_DIR:-/tmp/litertlm_saved}"
-QUANT_RECIPE="${QUANT_RECIPE:-dynamic_wi4_afp32}"
+QUANT_RECIPE="${QUANT_RECIPE:-gemma4_mixed48}"
 
 FLAGS="
   --task=image_text_to_text
@@ -83,6 +83,7 @@ PYEOF
 echo "[export_litertlm] [1/5] Exporting embedder + per_layer_embedder (Converter V2)..."
 python3 -u - "$MODEL_SRC" "$WORK_DIR" "$QUANT_RECIPE" << 'PYEOF'
 import os, sys
+from ai_edge_quantizer import quantizer as quantizer_lib, recipe as recipe_lib
 from litert_torch.generative.export_hf.core import export_lib, exportable_module
 
 model_src, work_dir, quant_recipe = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -104,18 +105,41 @@ cfg = exportable_module.ExportableModuleConfig(
 )
 src = export_lib.load_model(cfg.model, cfg)
 art = export_lib.ExportedModelArtifacts()
-if not os.path.exists(os.path.join(work_dir, "embedder_quantized.tflite")):
+emb_q = os.path.join(work_dir, "embedder_quantized.tflite")
+if not os.path.exists(emb_q):
     art = export_lib.export_embedder_model(src, cfg, art)
-    export_lib.maybe_quantize_model(os.path.join(work_dir, "embedder.tflite"), quant_recipe)
-    os.remove(os.path.join(work_dir, "embedder.tflite"))
+    emb_f = os.path.join(work_dir, "embedder.tflite")
+    r = getattr(recipe_lib, quant_recipe)()
+    if isinstance(r, dict):
+        qt = quantizer_lib.Quantizer(emb_f)
+        qt.load_quantization_recipe(r["tf_lite_embedder"])
+        qt.quantize().export_model(emb_q, overwrite=True)
+    else:
+        export_lib.maybe_quantize_model(emb_f, quant_recipe)
+    os.remove(emb_f)
 if not os.path.exists(os.path.join(work_dir, "per_layer_embedder_quantized.tflite")):
     art = export_lib.export_additional_models(src, cfg, art)
 PYEOF
 
 if [ -f "$WORK_DIR/per_layer_embedder.tflite" ] && [ ! -f "$WORK_DIR/per_layer_embedder_quantized.tflite" ]; then
   echo "[export_litertlm] [2/5] Quantizing per_layer_embedder ($QUANT_RECIPE) in isolated process..."
-  python3 -u -c "from litert_torch.generative.export_hf.core import export_lib; export_lib.maybe_quantize_model('$WORK_DIR/per_layer_embedder.tflite', '$QUANT_RECIPE')"
-  rm -f "$WORK_DIR/per_layer_embedder.tflite"
+  python3 -u - "$WORK_DIR" "$QUANT_RECIPE" << 'PYEOF'
+import os, sys
+from ai_edge_quantizer import quantizer as quantizer_lib, recipe as recipe_lib
+from litert_torch.generative.export_hf.core import export_lib
+
+work_dir, quant_recipe = sys.argv[1], sys.argv[2]
+ple_f = os.path.join(work_dir, "per_layer_embedder.tflite")
+ple_q = os.path.join(work_dir, "per_layer_embedder_quantized.tflite")
+r = getattr(recipe_lib, quant_recipe)()
+if isinstance(r, dict):
+    qt = quantizer_lib.Quantizer(ple_f)
+    qt.load_quantization_recipe(r["tf_lite_per_layer_embedder"])
+    qt.quantize().export_model(ple_q, overwrite=True)
+else:
+    export_lib.maybe_quantize_model(ple_f, quant_recipe)
+os.remove(ple_f)
+PYEOF
 fi
 
 if [ ! -f "$WORK_DIR/model_quantized.tflite" ]; then
@@ -148,8 +172,23 @@ PYEOF
   rm -rf "$WORK_DIR/model_intermediates"
 
   echo "[export_litertlm] [4/5] Quantizing prefill_decode ($QUANT_RECIPE) in isolated process..."
-  python3 -u -c "from litert_torch.generative.export_hf.core import export_lib; export_lib.maybe_quantize_model('$WORK_DIR/model.tflite', '$QUANT_RECIPE')"
-  rm -f "$WORK_DIR/model.tflite"
+  python3 -u - "$WORK_DIR" "$QUANT_RECIPE" << 'PYEOF'
+import os, sys
+from ai_edge_quantizer import quantizer as quantizer_lib, recipe as recipe_lib
+from litert_torch.generative.export_hf.core import export_lib
+
+work_dir, quant_recipe = sys.argv[1], sys.argv[2]
+pd_f = os.path.join(work_dir, "model.tflite")
+pd_q = os.path.join(work_dir, "model_quantized.tflite")
+r = getattr(recipe_lib, quant_recipe)()
+if isinstance(r, dict):
+    qt = quantizer_lib.Quantizer(pd_f)
+    qt.load_quantization_recipe(r["tf_lite_prefill_decode"])
+    qt.quantize().export_model(pd_q, overwrite=True)
+else:
+    export_lib.maybe_quantize_model(pd_f, quant_recipe)
+os.remove(pd_f)
+PYEOF
 fi
 
 echo "[export_litertlm] [5/5] Exporting vision encoder/adapter/eoi + SP_Tokenizer and packaging .litertlm..."
