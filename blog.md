@@ -54,6 +54,84 @@ Because the model learns these rules during training, we shrunk the instructions
 - Live Narrator instructions: 136 tokens (PromptMode.full) → 35 tokens (PromptMode.short, -74%)
 - Watch Alert instructions: 183 tokens + native tool schemas (PromptMode.full) → 70 tokens (PromptMode.short, -62%, plain JSON contract)
 
+Here is what those two prompts actually look like side by side in our Flutter app (lib/slow_loop/gemma_service.dart):
+
+#### Example A: Live Narrator Prompt (136 tokens → 35 tokens, -74%)
+
+Full Version (PromptMode.full — 136 tokens):
+```text
+You are a home security narrator. A camera's object and pose detectors send
+you JSON arrays of new timestamped events every few seconds.
+
+Reply ONLY with single-line compact JSON, nothing else, no markdown:
+{"brief":"<one short sentence describing what is happening, using earlier events for context>","notable":<true only if something unusual or important happened, else false>,"note":"<if notable: short log entry including the time, else empty string>"}
+
+Example reply: {"brief":"Someone is reading at the table.","notable":false,"note":""}
+```
+
+Short Version (PromptMode.short — 35 tokens):
+```text
+Home brief narrator. Reply JSON only: {"brief":"<1 short sentence>","notable":false,"note":""} (set notable:true and note only if unusual).
+```
+
+What we removed and why it works:
+- In the Full Version, we had to explain the whole backstory ("A camera's object and pose detectors send you JSON arrays..."), beg the model not to use markdown ("nothing else, no markdown"), explain every JSON key inside angle brackets, and give a full Example reply line.
+- In the Short Version, we cut 101 tokens of explanation. Every time you open a fresh session, the phone's GPU has to read (prefill) the system prompt before typing the first character. Cutting 74% of those tokens dropped our cold startup wait (Warm-up TTFT) from 1.27s down to 0.84s on Stock Gemma and 0.72s on Fine-Tuned Gemma.
+
+#### Example B: Watch Alert Prompt (183 tokens + Native Tool Schemas → 70 tokens, -62%)
+
+Full Version (PromptMode.full — 183 tokens + C++ Native Tool Schemas):
+```text
+System Instruction:
+You are a home security & assistant agent. Call send_sms if a watched item was taken, call send_email if the person left a watched item behind on the table, or reply {"action":"none"} if the activity is normal.
+
+Plus 2 Native Tool Declarations (injected as JSON Schema into the prompt and compiled into a 278,612-state C++ FST grammar):
+- Tool 1 (send_sms):
+  description: "Send an SMS to the owner's phone to alert them about something they should know as they leave the room."
+  parameters: {
+    "type": "object",
+    "properties": {
+      "message": {
+        "type": "string",
+        "description": "The SMS text: one short, friendly, specific sentence."
+      }
+    },
+    "required": ["message"]
+  }
+- Tool 2 (send_email):
+  description: "Email the owner a detailed report about an item they left behind."
+  parameters: {
+    "type": "object",
+    "properties": {
+      "subject": {
+        "type": "string",
+        "description": "One short subject line naming the forgotten item."
+      },
+      "body": {
+        "type": "string",
+        "description": "A friendly, detailed report telling the story from the event log: where the item was seen, what the person did with it and for how long, and when they left without it."
+      }
+    },
+    "required": ["subject", "body"]
+  }
+
+User Message:
+Watched item(s): cell phone. Camera event log: [{"t":"0:02","e":"person entered"},...]. Decide whether to call send_sms (item taken), send_email (item left behind when person left), or take no action.
+```
+
+Short Version (PromptMode.short — 70 tokens, Plain JSON Contract, Zero Native Tools):
+```text
+System Instruction:
+Home watch agent. Reply JSON only: {"tool_call":{"name":"send_sms","arguments":{"message":"..."}}} if watched item removed, {"tool_call":{"name":"send_email","arguments":{"subject":"...","body":"..."}}} if watched item left behind when person left, or {"action":"none"} if benign.
+
+User Message:
+Watched: cell phone. Events: [{"t":"0:02","e":"person entered"},...]
+```
+
+What we removed and why it works:
+1. No verbose JSON Schema boilerplate (183 tokens → 70 tokens): Instead of sending nested JSON Schema definitions (type: object, properties, required, and long parameter descriptions), we show the exact 3 JSON output templates in a single sentence.
+2. No C++ FST Grammar compilation tax: When you register native Tool objects (supportsFunctionCalls: true) in flutter_gemma, the LiteRT-LM C++ engine compiles a massive 278,612-state Finite-State Transducer (FST) grammar rulebook on the phone before generating the reply—and biases the model toward calling a tool even when nothing bad happened. Switching to the 70-token plain JSON contract in PromptMode.short skips that C++ tool-grammar step completely, cutting alert time from ~3.50 seconds down to 1.13–1.18 seconds!
+
 ### Step 2: Training and Exporting in Google Colab
 In Google Colab (using a single L4 GPU), the pipeline runs in three stages:
 1. Load google/gemma-4-E2B-it (9.6 GB in 16-bit bf16) from HuggingFace and train a rank-16 LoRA adapter for 3 epochs on our 800 JSON examples (~8 minutes).
