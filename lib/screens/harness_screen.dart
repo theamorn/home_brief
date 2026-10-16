@@ -352,16 +352,53 @@ class _HarnessScreenState extends State<HarnessScreen> {
       _logDeterministicWatchRouterTiming();
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_prefsJevKey, key);
-      await _jevService.runAlertEvalSuite(
+      final initialJev = await _jevService.runAlertEvalSuite(
         alertEvalFixtures,
         apiKey: key,
         warmup: true,
+        questionOverride: JevService.initialQuestionDefinition,
         onProgress: (i, total, fixture, {required isWarmup}) {
           if (!mounted) return;
           setState(() {
             _status = isWarmup
                 ? 'Jev API warm-up (TLS handshake)…'
-                : 'Jev API eval (${i + 1}/$total): ${fixture.id}…';
+                : 'Jev API initial criteria (${i + 1}/$total): ${fixture.id}…';
+          });
+        },
+        onFixtureResult: (res) {
+          final conf = res.rawArgs?['confidence'];
+          debugPrint(
+            '[jev-initial-a8dacd4] ${res.fixtureId} (${res.category}): '
+            'expected=${res.expectedTool} actual=${res.actualTool} '
+            'match=${res.matchesExpected} latency=${res.total.inMilliseconds}ms '
+            'conf=$conf',
+          );
+        },
+      );
+      final initMatches = initialJev.where((r) => r.matchesExpected).length;
+      final initBenign =
+          initialJev.where((r) => r.category == 'benign').toList();
+      final initFalseFires =
+          initBenign.where((r) => r.actualTool != 'none').length;
+      final initRecall = initialJev
+          .where((r) => r.expectedTool != 'none' && r.matchesExpected)
+          .length;
+      final initLat = computeAlertLatencySummary(initialJev);
+      debugPrint(
+        '[jev-initial-a8dacd4] SUMMARY: accuracy=$initMatches/${initialJev.length} '
+        'benign_false_fires=$initFalseFires/${initBenign.length} '
+        'positive_recall=$initRecall/8 '
+        'p50=${initLat.p50Total.inMilliseconds}ms '
+        'p90=${initLat.p90Total.inMilliseconds}ms',
+      );
+      await _jevService.runAlertEvalSuite(
+        alertEvalFixtures,
+        apiKey: key,
+        warmup: false,
+        onProgress: (i, total, fixture, {required isWarmup}) {
+          if (!mounted) return;
+          setState(() {
+            _status = 'Jev API eval (${i + 1}/$total): ${fixture.id}…';
           });
         },
         onFixtureResult: (res) {

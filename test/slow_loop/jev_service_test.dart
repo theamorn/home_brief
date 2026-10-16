@@ -66,6 +66,17 @@ void main() {
     expect(q['instructions'], isA<String>());
     final criteria = q['criteria'] as Map<String, dynamic>;
     expect(criteria.keys, containsAll(['send_sms', 'send_email', 'none']));
+
+    final initialPayload = JevService.buildRequestPayload(
+      fixture,
+      questionOverride: JevService.initialQuestionDefinition,
+    );
+    final initialQuestions =
+        initialPayload['questions'] as Map<String, dynamic>;
+    expect(
+      initialQuestions[JevService.questionId],
+      same(JevService.initialQuestionDefinition),
+    );
   });
 
   test('parseSystemOneResponse parses choice, confidence, probabilities, and usage', () {

@@ -79,8 +79,35 @@ class JevService {
   static const String defaultEndpoint = 'https://api.typesafe.ai/v1/systemone';
   static const String questionId = 'watch_action';
 
+  /// Initial System One `choice` criteria from commit `a8dacd4` (before we
+  /// clarified in `c4bf350` that `'person holding <item>'` without
+  /// `'<item> removed'` is not removal). Kept so the harness can benchmark
+  /// both the initial and refined criteria on-device.
+  static const Map<String, dynamic> initialQuestionDefinition = {
+    'type': 'choice',
+    'instructions':
+        'Given watched_items and the chronological camera_event_log, which '
+        'watch alert action should be triggered at the end of the log?',
+    'criteria': {
+      'send_sms':
+          'A watched item (listed in watched_items) was removed and did NOT '
+          'reappear later in the log (taken/stolen from the room). Do not '
+          'choose if only an unwatched item was removed or if the watched '
+          'item reappeared before the log ended.',
+      'send_email':
+          'The person left the room ("person left") while a watched item '
+          '(listed in watched_items) that appeared earlier was never removed '
+          '(left behind on the table). Do not choose if no watched item '
+          'appeared.',
+      'none':
+          'Normal/benign activity: only unwatched items were removed or left '
+          'behind, or a watched item was moved/held/briefly occluded and '
+          'reappeared while the person stayed in the room.',
+    },
+  };
+
   /// System One `choice` primitive mapping the camera event log and watched
-  /// items to our three watch alert actions.
+  /// items to our three watch alert actions (refined in commit `c4bf350`).
   static const Map<String, dynamic> questionDefinition = {
     'type': 'choice',
     'instructions':
@@ -130,6 +157,7 @@ class JevService {
   static Map<String, dynamic> buildRequestPayload(
     AlertEvalFixture fixture, {
     String model = defaultModel,
+    Map<String, dynamic>? questionOverride,
   }) {
     List<dynamic> decodedEvents;
     try {
@@ -145,7 +173,7 @@ class JevService {
         'camera_event_log': decodedEvents,
       },
       'questions': {
-        questionId: questionDefinition,
+        questionId: questionOverride ?? questionDefinition,
       },
     };
   }
@@ -214,6 +242,7 @@ class JevService {
   Future<AlertEvalResult> evaluateWatchFixture(
     AlertEvalFixture fixture, {
     String? apiKey,
+    Map<String, dynamic>? questionOverride,
   }) async {
     final effectiveKey = apiKey != null ? apiKey.trim() : this.apiKey;
     if (effectiveKey.isEmpty) {
@@ -223,9 +252,14 @@ class JevService {
       );
     }
 
-    final payload = buildRequestPayload(fixture, model: model);
+    final activeQuestion = questionOverride ?? questionDefinition;
+    final payload = buildRequestPayload(
+      fixture,
+      model: model,
+      questionOverride: activeQuestion,
+    );
     final bodyBytes = utf8.encode(jsonEncode(payload));
-    final framingJson = jsonEncode(questionDefinition);
+    final framingJson = jsonEncode(activeQuestion);
     final stateJson = jsonEncode(payload['state']);
     final split = estimateTokenSplit(framingJson, stateJson);
 
@@ -286,11 +320,12 @@ class JevService {
   ///
   /// When [warmup] is true (default), performs one untimed warm-up request
   /// first so DNS + TLS handshake overhead does not skew steady-state `p50`
-  /// and `p90` API latency across the 12 evaluation fixtures.
+  /// and `p90` API latency across the evaluation fixtures.
   Future<List<AlertEvalResult>> runAlertEvalSuite(
     List<AlertEvalFixture> fixtures, {
     String? apiKey,
     bool warmup = true,
+    Map<String, dynamic>? questionOverride,
     void Function(
       int index,
       int total,
@@ -303,14 +338,22 @@ class JevService {
 
     if (warmup) {
       onProgress?.call(0, fixtures.length, fixtures.first, isWarmup: true);
-      await evaluateWatchFixture(fixtures.first, apiKey: apiKey);
+      await evaluateWatchFixture(
+        fixtures.first,
+        apiKey: apiKey,
+        questionOverride: questionOverride,
+      );
     }
 
     final results = <AlertEvalResult>[];
     for (var i = 0; i < fixtures.length; i++) {
       final fixture = fixtures[i];
       onProgress?.call(i, fixtures.length, fixture, isWarmup: false);
-      final res = await evaluateWatchFixture(fixture, apiKey: apiKey);
+      final res = await evaluateWatchFixture(
+        fixture,
+        apiKey: apiKey,
+        questionOverride: questionOverride,
+      );
       results.add(res);
       onFixtureResult?.call(res);
     }
