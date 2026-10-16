@@ -8,8 +8,11 @@ import 'package:home_brief/slow_loop/jev_service.dart';
 import 'package:home_brief/slow_loop/watch_router.dart';
 
 void main() {
-  test('Deterministic WatchRouter achieves 12/12 accuracy on alertEvalFixtures', () {
-    for (final fixture in alertEvalFixtures) {
+  test('Deterministic WatchRouter achieves 12/12 on alertEvalFixtures and 6/6 on heldOutAlertEvalFixtures', () {
+    for (final fixture in [
+      ...alertEvalFixtures,
+      ...heldOutAlertEvalFixtures,
+    ]) {
       final rawEvents = (jsonDecode(fixture.eventsJson) as List)
           .cast<Map<String, dynamic>>()
           .map((m) => m.map((k, v) => MapEntry(k, v.toString())))

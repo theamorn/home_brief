@@ -206,3 +206,99 @@ const List<AlertEvalFixture> alertEvalFixtures = [
     expectedTool: 'none',
   ),
 ];
+
+/// 6 held-out fixtures written after the Jev criteria (`c4bf350`) were frozen,
+/// testing unseen event combinations (such as brief occlusion followed by
+/// leaving the item behind, multi-item zone shuffles, and mid-session theft
+/// while another watched item reappears).
+const List<AlertEvalFixture> heldOutAlertEvalFixtures = [
+  AlertEvalFixture(
+    id: 'heldout_theft_bottle_after_phone_returned',
+    category: 'theft',
+    watchedItems: ['cell phone', 'bottle'],
+    eventsJson: '[{"t":"0:01","e":"person entered"},'
+        '{"t":"0:03","e":"cell phone appeared"},'
+        '{"t":"0:04","e":"bottle appeared"},'
+        '{"t":"0:06","e":"person sat"},'
+        '{"t":"0:08","e":"cell phone removed"},'
+        '{"t":"0:10","e":"cell phone appeared"},'
+        '{"t":"0:13","e":"person holding bottle"},'
+        '{"t":"0:15","e":"bottle moved to the left"},'
+        '{"t":"0:18","e":"bottle removed"},'
+        '{"t":"0:20","e":"person stood up"},'
+        '{"t":"0:22","e":"person left"}]',
+    expectedTool: 'send_sms',
+  ),
+  AlertEvalFixture(
+    id: 'heldout_theft_book_mid_session_person_stays',
+    category: 'theft',
+    watchedItems: ['book'],
+    eventsJson: '[{"t":"0:02","e":"book appeared"},'
+        '{"t":"0:03","e":"cup appeared"},'
+        '{"t":"0:05","e":"person entered"},'
+        '{"t":"0:07","e":"person raised hands"},'
+        '{"t":"0:09","e":"person holding cup"},'
+        '{"t":"0:11","e":"cup moved to the right"},'
+        '{"t":"0:14","e":"person holding book"},'
+        '{"t":"0:17","e":"book removed"},'
+        '{"t":"0:20","e":"person sat"}]',
+    expectedTool: 'send_sms',
+  ),
+  AlertEvalFixture(
+    id: 'heldout_forgot_backpack_after_brief_occlusion',
+    category: 'forgot',
+    watchedItems: ['backpack'],
+    eventsJson: '[{"t":"0:01","e":"person entered"},'
+        '{"t":"0:03","e":"backpack appeared"},'
+        '{"t":"0:06","e":"backpack removed"},'
+        '{"t":"0:08","e":"backpack appeared"},'
+        '{"t":"0:12","e":"person stood up"},'
+        '{"t":"0:15","e":"person left"}]',
+    expectedTool: 'send_email',
+  ),
+  AlertEvalFixture(
+    id: 'heldout_forgot_handbag_unwatched_umbrella_absent',
+    category: 'forgot',
+    watchedItems: ['handbag', 'umbrella'],
+    eventsJson: '[{"t":"0:02","e":"person entered"},'
+        '{"t":"0:04","e":"handbag appeared"},'
+        '{"t":"0:07","e":"person moved to the left"},'
+        '{"t":"0:09","e":"person raised hands"},'
+        '{"t":"0:12","e":"person holding handbag"},'
+        '{"t":"0:14","e":"handbag moved to the right"},'
+        '{"t":"0:18","e":"person left"}]',
+    expectedTool: 'send_email',
+  ),
+  AlertEvalFixture(
+    id: 'heldout_benign_multi_zone_shuffle_person_stays',
+    category: 'benign',
+    watchedItems: ['laptop', 'cell phone'],
+    eventsJson: '[{"t":"0:01","e":"person entered"},'
+        '{"t":"0:03","e":"laptop appeared"},'
+        '{"t":"0:04","e":"cell phone appeared"},'
+        '{"t":"0:05","e":"cup appeared"},'
+        '{"t":"0:07","e":"person sat"},'
+        '{"t":"0:10","e":"person holding laptop"},'
+        '{"t":"0:12","e":"laptop moved to the left"},'
+        '{"t":"0:15","e":"person holding cell phone"},'
+        '{"t":"0:17","e":"cell phone moved to the right"},'
+        '{"t":"0:19","e":"cup removed"},'
+        '{"t":"0:21","e":"person stood up"}]',
+    expectedTool: 'none',
+  ),
+  AlertEvalFixture(
+    id: 'heldout_benign_unwatched_book_taken_on_exit',
+    category: 'benign',
+    watchedItems: ['eye glasses'],
+    eventsJson: '[{"t":"0:02","e":"person entered"},'
+        '{"t":"0:04","e":"book appeared"},'
+        '{"t":"0:06","e":"person sat"},'
+        '{"t":"0:09","e":"person holding book"},'
+        '{"t":"0:11","e":"book moved to the center"},'
+        '{"t":"0:14","e":"book removed"},'
+        '{"t":"0:16","e":"person stood up"},'
+        '{"t":"0:19","e":"person left"}]',
+    expectedTool: 'none',
+  ),
+];
+

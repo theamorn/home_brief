@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -6,6 +8,7 @@ import '../demo_config.dart';
 import '../slow_loop/demo_script.dart';
 import '../slow_loop/gemma_service.dart';
 import '../slow_loop/jev_service.dart';
+import '../slow_loop/watch_router.dart';
 
 class _ModelRunSnapshot {
   final String label;
@@ -150,6 +153,54 @@ class _HarnessScreenState extends State<HarnessScreen> {
     }
   }
 
+  void _logDeterministicWatchRouterTiming() {
+    for (final suiteEntry in [
+      ('main12', alertEvalFixtures),
+      ('heldout6', heldOutAlertEvalFixtures),
+    ]) {
+      final suiteName = suiteEntry.$1;
+      final fixtures = suiteEntry.$2;
+      final micros = <int>[];
+      var matches = 0;
+      for (final f in fixtures) {
+        final sw = Stopwatch()..start();
+        final rawEvents = (jsonDecode(f.eventsJson) as List)
+            .cast<Map<String, dynamic>>()
+            .map((m) => m.map((k, v) => MapEntry(k, v.toString())))
+            .toList();
+        final decision = evaluateScriptedWatchTurn(
+          watchMode: WatchMode.auto,
+          events: rawEvents,
+          watchlist: f.watchedItems.toSet(),
+          scriptedPresent: <String>{},
+        );
+        final actual = switch (decision) {
+          WatchUnifiedCandidate(:final taken) when taken.isNotEmpty =>
+            'send_sms',
+          WatchUnifiedCandidate(:final leftBehind) when leftBehind.isNotEmpty =>
+            'send_email',
+          _ => 'none',
+        };
+        final elapsedUs = sw.elapsedMicroseconds;
+        micros.add(elapsedUs);
+        if (actual == f.expectedTool) matches++;
+        debugPrint(
+          '[watchrouter-eval] suite=$suiteName ${f.id} (${f.category}): '
+          'expected=${f.expectedTool} actual=$actual '
+          'match=${actual == f.expectedTool} elapsedUs=${elapsedUs}us',
+        );
+      }
+      micros.sort();
+      final p50Us = micros[((micros.length - 1) * 0.5).round()];
+      final p90Us = micros[((micros.length - 1) * 0.9).round()];
+      debugPrint(
+        '[watchrouter-eval] SUMMARY suite=$suiteName '
+        'accuracy=$matches/${fixtures.length} '
+        'p50Us=${p50Us}us p90Us=${p90Us}us',
+      );
+    }
+  }
+
   Future<void> _runScene() async {
     if (!_service.isLoaded) return;
     setState(() {
@@ -167,6 +218,15 @@ class _HarnessScreenState extends State<HarnessScreen> {
           'Warm-up (instructions)',
           'Status check. Reply in the JSON format with brief "ready".',
         );
+        debugPrint(
+          '[narrator-eval] model=$_currentModelLabel mode=${_promptMode.name} '
+          'turn="${warmup.label}" framingTok=${warmup.framingTokens} '
+          'payloadTok=${warmup.payloadTokens} '
+          'ttft=${warmup.ttft?.inMilliseconds ?? -1}ms '
+          'toJson=${warmup.toJson?.inMilliseconds ?? -1}ms '
+          'total=${warmup.total.inMilliseconds}ms '
+          'ok=${warmup.jsonOk} brief=${jsonEncode(warmup.brief)}',
+        );
         setState(() => _results.add(warmup));
       }
 
@@ -178,6 +238,15 @@ class _HarnessScreenState extends State<HarnessScreen> {
         }
         final result =
             await _service.runTurn(turn.label, 'New events: ${turn.events}');
+        debugPrint(
+          '[narrator-eval] model=$_currentModelLabel mode=${_promptMode.name} '
+          'turn="${result.label}" framingTok=${result.framingTokens} '
+          'payloadTok=${result.payloadTokens} '
+          'ttft=${result.ttft?.inMilliseconds ?? -1}ms '
+          'toJson=${result.toJson?.inMilliseconds ?? -1}ms '
+          'total=${result.total.inMilliseconds}ms '
+          'ok=${result.jsonOk} brief=${jsonEncode(result.brief)}',
+        );
         setState(() {
           _results.add(result);
           if (result.notable && (result.note?.isNotEmpty ?? false)) {
@@ -204,6 +273,7 @@ class _HarnessScreenState extends State<HarnessScreen> {
       _alertResults.clear();
     });
     try {
+      _logDeterministicWatchRouterTiming();
       for (var i = 0; i < alertEvalFixtures.length; i++) {
         final fixture = alertEvalFixtures[i];
         setState(() => _status =
@@ -232,6 +302,25 @@ class _HarnessScreenState extends State<HarnessScreen> {
         'p50Total=${lat.p50Total.inMilliseconds}ms '
         'p90Total=${lat.p90Total.inMilliseconds}ms',
       );
+      if (_promptMode == PromptMode.criteria) {
+        final heldOutRes = <AlertEvalResult>[];
+        for (final hf in heldOutAlertEvalFixtures) {
+          final r = await _service.runAlertEval(
+            hf,
+            promptMode: _promptMode,
+            forceToolChoice: _forceToolChoice,
+          );
+          heldOutRes.add(r);
+        }
+        final hMatches = heldOutRes.where((r) => r.matchesExpected).length;
+        final hLat = computeAlertLatencySummary(heldOutRes);
+        debugPrint(
+          '[heldout-gemma] SUMMARY model=$_currentModelLabel mode=${_promptMode.name} '
+          'accuracy=$hMatches/${heldOutRes.length} '
+          'p50Ttft=${hLat.p50Ttft.inMilliseconds}ms '
+          'p50Total=${hLat.p50Total.inMilliseconds}ms',
+        );
+      }
       setState(() {
         _saveSnapshot();
         _status =
@@ -260,6 +349,7 @@ class _HarnessScreenState extends State<HarnessScreen> {
       _status = 'Warming up TypeSafe Jev API TLS connection…';
     });
     try {
+      _logDeterministicWatchRouterTiming();
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_prefsJevKey, key);
       await _jevService.runAlertEvalSuite(
@@ -285,6 +375,27 @@ class _HarnessScreenState extends State<HarnessScreen> {
           if (!mounted) return;
           setState(() => _jevAlertResults.add(res));
         },
+      );
+      final heldOutJev = await _jevService.runAlertEvalSuite(
+        heldOutAlertEvalFixtures,
+        apiKey: key,
+        warmup: false,
+        onFixtureResult: (res) {
+          final conf = res.rawArgs?['confidence'];
+          debugPrint(
+            '[heldout-jev] ${res.fixtureId} (${res.category}): '
+            'expected=${res.expectedTool} actual=${res.actualTool} '
+            'match=${res.matchesExpected} latency=${res.total.inMilliseconds}ms '
+            'conf=$conf',
+          );
+        },
+      );
+      final hJevMatches = heldOutJev.where((r) => r.matchesExpected).length;
+      final hJevLat = computeAlertLatencySummary(heldOutJev);
+      debugPrint(
+        '[heldout-jev] SUMMARY: accuracy=$hJevMatches/${heldOutJev.length} '
+        'p50=${hJevLat.p50Total.inMilliseconds}ms '
+        'p90=${hJevLat.p90Total.inMilliseconds}ms',
       );
       if (mounted) {
         final lat = computeAlertLatencySummary(_jevAlertResults);
