@@ -171,7 +171,7 @@ Think of Stock Normal Gemma as a smart new employee on their first day who has n
 In Google Colab (using a single L4 GPU), the pipeline runs in three stages:
 1. Load google/gemma-4-E2B-it (9.6 GB in 16-bit bf16) from HuggingFace and train a rank-16 LoRA adapter for 3 epochs on our 800 JSON examples (~8–10 minutes).
 2. Merge the LoRA adapter back into the base model (merge_and_unload()) so the fine-tuned model adds 0 extra parameters.
-3. Convert the merged PyTorch model into an Android .litertlm bundle quantized with Google's int4 recipe (2.54 GiB) to compare against the 2.40 GiB Stock Gemma 4 E2B model on the phone.
+3. Convert the merged PyTorch model into an Android .litertlm bundle (2.54 GiB), compressed to 4-bit with the open-source converter, to compare against Google's 2.40 GiB stock bundle.
 
 ---
 
@@ -186,7 +186,7 @@ While Google's official LiteRT-LM documentation includes a "Deploy from Safetens
 3. Passing --experimental_lightweight_conversion saves Colab RAM, but silently breaks OpenCL GPU acceleration on Android. Instead, we used Converter V2 (tf-nightly) and ran each submodel conversion in a separate subprocess so Colab's 52 GB RAM did not run out.
 4. Gemma 4 E2B uses Per-Layer Embeddings (PLE)—a large lookup table (tf_lite_per_layer_embedder) that feeds extra vocabulary data into every layer—requiring --externalize_embedder during conversion.
 5. HuggingFace's default Gemma 4 chat template uses Python .get() calls that crash LiteRT-LM's C++ Jinja engine on Android, and transformers 5.x omits the raw SentencePiece tokenizer.model file unless you bundle it explicitly.
-6. All three internal submodels (embedder, per_layer_embedder, and prefill_decode) must be exported and quantized together from the same checkpoint. Note also that the public open-source ai-edge-torch converter produces slightly different internal submodel sizes than Google's stock 2.40 GiB bundle (our exported prefill_decode is 1,106 MB vs 780 MB in stock, and embedder is 198 MB vs 99 MB, for a 2.54 GiB total bundle).
+6. All three internal submodels (embedder, per_layer_embedder, and prefill_decode) must be exported and quantized together from the same checkpoint. Our exported bundle also isn't packed identically to Google's stock bundle: its embedder is twice the size (198 MB vs 99 MB) and its prefill_decode is 42% larger (1,106 MB vs 780 MB), so some parts are likely stored at higher precision. Speed or quality differences between the two bundles therefore can't be credited to fine-tuning alone.
 
 ### Finding 2: The Plot Twist — Stock Gemma + Prompt Engineering Beat Our Fine-Tuned Model!
 Before looking at the fine-tuned model, look at what happened on Stock Normal Gemma (2.40 GiB) just by tuning how we prompt it:
