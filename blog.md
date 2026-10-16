@@ -229,43 +229,47 @@ All numbers below were measured on the same physical Android phone (Oppo Find N3
 | Normal Gemma (2.40 GiB) | PromptMode.short (Short Prompt) | ~35 tok (-74%) | 0.84s (-34%) | 0.31s | 0.37s | 1.55s | 1.67s | 100% (5/5) — Full descriptive sentences |
 | Fine-Tuned Gemma (2.54 GiB) | PromptMode.short (Short Prompt) | ~35 tok (-74%) | 0.72s (-43%) | 0.25s | 0.27s | 1.47s | 1.53s | 100% (5/5) — Degenerate 2-word briefs ("Event update") |
 
-### Table 2: Watch Alert Suite (12 Test Cases: 4 Theft, 4 Forgot, 4 Harmless — Fresh Session per Alert)
+### Table 2: Watch Alert Suite (12 Test Cases: 4 Theft, 4 Forgot, 4 Harmless — On-Device Gemma vs. Cloud TypeSafe Jev API)
 
-| Model | Runtime Prompt Mode | Est. Framing Tokens | Alert p50 TTFT | Alert p50 Total Time | Overall Accuracy (12) | Harmless False Alarms (4) | Positive Alert Recall (8) |
-|---|---|---:|---:|---:|---:|---:|---:|
-| Normal Gemma (2.40 GiB) | PromptMode.full (Long Prompt + C++ FST Tools) | ~183 tok (53 sys + 130 schema) | ~1.30s | ~3.50s | 6/12 (50%) | 4/4 (100% false alarm) | 6/8 (75%) |
-| Normal Gemma (2.40 GiB) | PromptMode.short (Short Prompt + Plain JSON) | ~70 tok (-62%) | 0.80s | 1.18s (3.0× faster) | 6/12 (50%) | 1/4 (25% false alarm) | 3/8 (38%) |
-| Fine-Tuned Gemma (2.54 GiB) | PromptMode.short (Short Prompt + Plain JSON) | ~70 tok (-62%) | 0.77s | 1.13s (3.1× faster, always outputs "none") | 4/12 (33%) | 0/4 (0% false alarm) | 0/8 (0% — collapsed to "none") |
+To also see how a purpose-built "System One" decision API compares when internet connectivity is available, we added TypeSafe AI's Jev model (https://typesafe.ai/blog/introducing-system-one-models-and-jev — POST https://api.typesafe.ai/v1/systemone, jev-latest / jev-1.13.0) to our phone's benchmark harness (lib/slow_loop/jev_service.dart) and ran the exact same 12 Watch Alert cases from the CPH2499 device:
 
-### Side-by-Side Summary: Stock Gemma vs. Our First Fine-Tuned Gemma
+| Model / Engine | Runtime Mode / Endpoint | Est. Framing Tokens | Alert p50 TTFT | Alert p50 Total Time | Alert p90 Total Time | Overall Accuracy (12) | Harmless False Alarms (4) | Positive Alert Recall (8) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Normal Gemma (2.40 GiB On-Device) | PromptMode.full (Long Prompt + C++ FST Tools) | ~183 tok (53 sys + 130 schema) | ~1.30s | ~3.50s | ~3.80s | 6/12 (50%) | 4/4 (100% false alarm) | 6/8 (75%) |
+| Normal Gemma (2.40 GiB On-Device) | PromptMode.short (Short Prompt + Plain JSON) | ~70 tok (-62%) | 0.80s | 1.18s (3.0× faster) | 1.35s | 6/12 (50%) | 1/4 (25% false alarm) | 3/8 (38%) |
+| Fine-Tuned Gemma (2.54 GiB On-Device) | PromptMode.short (Short Prompt + Plain JSON) | ~70 tok (-62%) | 0.77s | 1.13s (3.1× faster, always outputs "none") | 1.24s | 4/12 (33%) | 0/4 (0% false alarm) | 0/8 (0% — collapsed to "none") |
+| TypeSafe Jev (jev-latest Cloud API) | POST /v1/systemone (choice primitive) | ~236 tok | 0.31s (311 ms) | 0.31s (311 ms — 11.3× faster) | 0.36s (362 ms) | 12/12 (100%) | 0/4 (0% false alarm) | 8/8 (100%) |
 
-| Category | Normal Gemma (2.40 GiB Stock) | Fine-Tuned Gemma (2.54 GiB LoRA) | Winner & Why |
-|---|---|---|---|
-| Best Steady-State Narrator Speed (p50 TTFT / toJson) | 0.18s / 1.18s (with PromptMode.full + KV cache) | 0.25s / 1.47s (with PromptMode.short) | Normal Gemma (+KV cache & fuller prompt) |
-| Multi-turn Narrative Sentence Quality | Natural scene descriptions across all 5 turns | Degraded to 2-word placeholders ("Event update") | Normal Gemma (single-turn training hurt multi-turn chat) |
-| Watch Alert Turnaround (p50, PromptMode.short) | 1.18s (down from ~3.50s — 3.0× faster) | 1.13s (only because it always wrote 17-char {"action":"none"}) | Normal Gemma (98% of the speedup while still writing real alerts) |
-| Watch Alert Overall Accuracy (12 cases) | 6/12 (50%) in both Full and Short modes | 4/12 (33% — 0/4 false alarms, but 0/8 positive recall) | Normal Gemma (Fine-Tuned model collapsed to "none") |
-| Valid JSON Formatting Rate | 100% (5/5) in both Full and Short modes | 100% (5/5) | Tie (Stock Gemma already formatted JSON 100% of the time) |
-| Engineering Effort | 10 minutes (prompt engineering + KV cache) | ~1 day (synthetic data + Colab LoRA + .litertlm export) | Normal Gemma |
+(Architectural note: On-device Gemma runs 100% offline in airplane mode and both chooses the tool and writes the SMS/email text on the phone's GPU. TypeSafe Jev is a cloud System One decision API that evaluates the camera event log over HTTPS and returns a calibrated choice — send_sms, send_email, or none — plus confidence in ~311 ms.)
+
+### Side-by-Side Summary: Normal Gemma vs. Fine-Tuned Gemma vs. TypeSafe Jev
+
+| Category | Normal Gemma (2.40 GiB On-Device) | Fine-Tuned Gemma (2.54 GiB On-Device) | TypeSafe Jev (jev-latest Cloud API) | Winner & Why |
+|---|---|---|---|---|
+| Best Steady-State Narrator Speed (p50 TTFT / toJson) | 0.18s / 1.18s (PromptMode.full + KV cache) | 0.25s / 1.47s (PromptMode.short) | N/A (Decision model, not prose generator) | Normal Gemma (+KV cache & fuller prompt) |
+| Multi-turn Narrative Sentence Quality | Natural scene descriptions across all 5 turns | Degraded to 2-word placeholders ("Event update") | N/A | Normal Gemma |
+| Watch Alert Decision Latency (p50 / p90) | 1.18s / 1.35s (PromptMode.short, down from ~3.50s) | 1.13s / 1.24s (only because it always wrote 17-char {"action":"none"}) | 0.31s (311 ms) / 0.36s (362 ms) | TypeSafe Jev (3.8× faster than Short Gemma, 11.3× faster than Full Gemma) |
+| Watch Alert Overall Accuracy (12 cases) | 6/12 (50%) in both Full and Short modes | 4/12 (33% — 0/4 false alarms, 0/8 positive recall) | 12/12 (100% — 0/4 false alarms, 8/8 positive recall) | TypeSafe Jev (100% accuracy across all theft, forgot, and harmless cases) |
+| Works 100% Offline (Airplane Mode) | Yes (On-Device GPU) | Yes (On-Device GPU) | No (Requires HTTPS API call) | On-Device Gemma |
+| Engineering Effort | 10 minutes (prompt engineering + KV cache) | ~1 day (synthetic data + Colab LoRA + .litertlm export) | 15 minutes (1 REST POST call to /v1/systemone) | Normal Gemma / TypeSafe Jev |
 
 ---
 
 ## 5. Conclusion: Is Fine-Tuning Gemma 4 Worth It for On-Device AI?
 
-After going through the entire journey—generating synthetic data, training LoRA in Google Colab, working through the 6 LiteRT-LM conversion gotchas, and running honest benchmarks on a real phone—here is my takeaway for fellow mobile developers:
+After going through the entire journey—generating synthetic data, training LoRA in Google Colab, working through the 6 LiteRT-LM conversion gotchas, and benchmarking Normal Gemma, Fine-Tuned Gemma, and TypeSafe Jev on a real phone—here is my takeaway for fellow mobile developers:
 
-### 1. Start with Prompt Engineering + KV Caching on Stock Gemma (It Won Our Benchmark!)
-Before you spend a day in Google Colab, look at what Stock Gemma 4 E2B (2.40 GiB) achieved with zero fine-tuning:
+### 1. For 100% Offline On-Device AI → Start with Prompt Engineering + KV Caching on Stock Gemma
+Before you spend a day in Google Colab, look at what Stock Gemma 4 E2B (2.40 GiB) achieved offline with zero fine-tuning:
 - For continuous multi-turn tasks (like our Live Narrator), keeping the chat session open (KV cache) with a clear, well-written prompt (PromptMode.full) gave us our fastest steady-state speed (0.18s TTFT, 1.18s to valid JSON), 100% valid JSON, and the best sentence quality.
 - For single-shot decisions (like our Watch Alerts), replacing native C++ tool schemas with a compact 70-token plain-JSON prompt (PromptMode.short) cut alert latency from ~3.50s down to 1.18s (3.0× faster) and cut false alarms from 100% down to 25%.
 
-### 2. Fine-Tuning Does NOT Automatically Make a Model Faster or More Accurate
+### 2. For Fast, High-Accuracy Decisions When Online → A "System One" Decision API (Jev) Crushes Both Latency and Accuracy
+If your app is online and needs to make a structured routing decision (like choosing between send_sms, send_email, or none from a sensor log), calling a specialized System One model like TypeSafe Jev (jev-latest) took just 311 ms (p50) on our phone—3.8× faster than Stock Gemma's 1.18s—and scored a perfect 12/12 (100%) accuracy with 0/4 false alarms and 8/8 positive recall. You can even combine both: let Jev (or deterministic Dart code) make the 300 ms routing decision, and only wake up local Gemma when an alert message actually needs to be composed!
+
+### 3. Fine-Tuning Does NOT Automatically Make a Small Model Faster or More Accurate
 Our experiment busted two common myths about fine-tuning small on-device models:
 - Myth 1 ("Fine-tuning makes the model run faster on the hardware"): A LoRA merge does not shrink the model architecture or reduce prefill math. If a fine-tuned model finishes earlier, check whether it is simply outputting fewer tokens (like our model writing "Event update" or {"action":"none"} instead of a real sentence).
 - Myth 2 ("Fine-tuning on synthetic data automatically improves accuracy"): Small 2B models are very sensitive to training data distribution. Because 50% of our initial watch training targets were the identical string {"action":"none"} (and prompt tokens were unmasked), our fine-tuned model collapsed to predicting {"action":"none"} 100% of the time—scoring 4/12 (33%) overall versus Stock Gemma's 6/12 (50%), and degrading into 2-word placeholders on multi-turn narration.
 
-### 3. When Should You Fine-Tune (And What Must You Do Differently)?
-Only reach for LoRA fine-tuning after you have maxed out prompt engineering and deterministic code routing (like our WatchRouter pre-filter in Dart). And if you do fine-tune:
-1. Mask prompt tokens (labels = -100) and strictly balance your target classes so one short exact string (like {"action":"none"}) cannot dominate training loss.
-2. Include multi-turn conversation rows in train.jsonl if your app reuses an open chat session at runtime.
-3. Always benchmark positive recall alongside false alarms—and inspect the actual text outputs, not just valid-JSON percentages and latency timers!
+If you do fine-tune a small on-device model, always mask prompt tokens (labels = -100), balance your target classes 1:1:1, include multi-turn examples if your app reuses a chat session, and benchmark positive recall alongside false alarms!

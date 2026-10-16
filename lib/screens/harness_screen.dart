@@ -258,6 +258,13 @@ class _HarnessScreenState extends State<HarnessScreen> {
           });
         },
         onFixtureResult: (res) {
+          final conf = res.rawArgs?['confidence'];
+          debugPrint(
+            '[jev-eval] ${res.fixtureId} (${res.category}): '
+            'expected=${res.expectedTool} actual=${res.actualTool} '
+            'match=${res.matchesExpected} latency=${res.total.inMilliseconds}ms '
+            'conf=$conf',
+          );
           if (!mounted) return;
           setState(() => _jevAlertResults.add(res));
         },
@@ -266,6 +273,19 @@ class _HarnessScreenState extends State<HarnessScreen> {
         final lat = computeAlertLatencySummary(_jevAlertResults);
         final matches =
             _jevAlertResults.where((r) => r.matchesExpected).length;
+        final benign =
+            _jevAlertResults.where((r) => r.category == 'benign').toList();
+        final falseFires = benign.where((r) => r.actualTool != 'none').length;
+        final posRecall = _jevAlertResults
+            .where((r) => r.expectedTool != 'none' && r.matchesExpected)
+            .length;
+        debugPrint(
+          '[jev-eval] SUMMARY: accuracy=$matches/${_jevAlertResults.length} '
+          'benign_false_fires=$falseFires/${benign.length} '
+          'positive_recall=$posRecall/8 '
+          'p50=${lat.p50Total.inMilliseconds}ms '
+          'p90=${lat.p90Total.inMilliseconds}ms',
+        );
         setState(() {
           _saveJevSnapshot();
           _status =
@@ -274,6 +294,7 @@ class _HarnessScreenState extends State<HarnessScreen> {
         });
       }
     } catch (e) {
+      debugPrint('[jev-eval] FAILED: $e');
       if (mounted) {
         setState(() => _status = 'Jev API eval failed: $e');
       }
