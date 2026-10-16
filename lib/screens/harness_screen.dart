@@ -5,18 +5,19 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../demo_config.dart';
 import '../slow_loop/demo_script.dart';
 import '../slow_loop/gemma_service.dart';
+import '../slow_loop/jev_service.dart';
 
 class _ModelRunSnapshot {
   final String label;
   final String modelPath;
-  final PromptMode promptMode;
+  final String promptLabel;
   final List<TurnResult> narratorResults;
   final List<AlertEvalResult> alertResults;
 
   const _ModelRunSnapshot({
     required this.label,
     required this.modelPath,
-    required this.promptMode,
+    required this.promptLabel,
     required this.narratorResults,
     required this.alertResults,
   });
@@ -24,8 +25,9 @@ class _ModelRunSnapshot {
 
 /// Slow-loop latency & alert harness: loads Gemma, replays both the scripted
 /// narrator scene and the 12-fixture Alert Eval Suite under `PromptMode.full`
-/// (~1000 tokens) vs `PromptMode.short` (~40 tokens), and outputs the 2x2
-/// markdown tables for the article.
+/// (~1000 tokens) vs `PromptMode.short` (~40 tokens), benchmarks TypeSafe AI's
+/// `jev-latest` (`System One`) API on the same 12 alert fixtures, and outputs
+/// markdown comparison tables.
 class HarnessScreen extends StatefulWidget {
   const HarnessScreen({super.key});
 
@@ -35,10 +37,16 @@ class HarnessScreen extends StatefulWidget {
 
 class _HarnessScreenState extends State<HarnessScreen> {
   static const _prefsPathKey = 'model_path';
+  static const _prefsJevKey = 'typesafe_api_key';
+  static const _jevSnapshotLabel = 'TypeSafe Jev API (jev-latest)';
 
   final _service = GemmaService();
+  final _jevService = JevService();
   final _pathController = TextEditingController(
     text: DemoConfig.stockGemmaModelPath,
+  );
+  final _jevKeyController = TextEditingController(
+    text: DemoConfig.typesafeApiKey,
   );
 
   bool _useGpu = true;
@@ -46,9 +54,10 @@ class _HarnessScreenState extends State<HarnessScreen> {
   PromptMode _promptMode = PromptMode.full;
   bool _forceToolChoice = false;
   bool _busy = false;
-  String _status = 'Load the model to begin.';
+  String _status = 'Load a Gemma model or run the TypeSafe Jev API benchmark.';
   final List<TurnResult> _results = [];
   final List<AlertEvalResult> _alertResults = [];
+  final List<AlertEvalResult> _jevAlertResults = [];
   final List<String> _memoryLog = [];
   final Map<String, _ModelRunSnapshot> _snapshots = {};
 
@@ -66,7 +75,7 @@ class _HarnessScreenState extends State<HarnessScreen> {
     _snapshots[key] = _ModelRunSnapshot(
       label: key,
       modelPath: _pathController.text.trim(),
-      promptMode: _promptMode,
+      promptLabel: _promptMode.name,
       narratorResults: _results.isNotEmpty
           ? List<TurnResult>.from(_results)
           : (existing?.narratorResults ?? const []),
@@ -76,20 +85,46 @@ class _HarnessScreenState extends State<HarnessScreen> {
     );
   }
 
+  void _saveJevSnapshot() {
+    if (_jevAlertResults.isEmpty) return;
+    _snapshots[_jevSnapshotLabel] = _ModelRunSnapshot(
+      label: _jevSnapshotLabel,
+      modelPath: JevService.defaultEndpoint,
+      promptLabel: 'choice',
+      narratorResults: const [],
+      alertResults: List<AlertEvalResult>.from(_jevAlertResults),
+    );
+  }
+
   @override
   void initState() {
     super.initState();
     SharedPreferences.getInstance().then((prefs) {
-      final saved = prefs.getString(_prefsPathKey);
-      if (saved != null && mounted) {
-        setState(() {
-          _pathController.text = saved;
-          if (saved.contains('tuned')) {
+      if (!mounted) return;
+      final savedPath = prefs.getString(_prefsPathKey);
+      final savedJevKey = prefs.getString(_prefsJevKey);
+      setState(() {
+        if (savedPath != null) {
+          _pathController.text = savedPath;
+          if (savedPath.contains('tuned')) {
             _promptMode = PromptMode.short;
           }
-        });
-      }
+        }
+        if (_jevKeyController.text.trim().isEmpty &&
+            savedJevKey != null &&
+            savedJevKey.isNotEmpty) {
+          _jevKeyController.text = savedJevKey;
+        }
+      });
     });
+  }
+
+  @override
+  void dispose() {
+    _jevService.close();
+    _pathController.dispose();
+    _jevKeyController.dispose();
+    super.dispose();
   }
 
   Future<void> _loadModel() async {
@@ -152,7 +187,8 @@ class _HarnessScreenState extends State<HarnessScreen> {
       }
       setState(() {
         _saveSnapshot();
-        _status = 'Narrator scene complete ($_currentModelLabel). Tap copy icon to export.';
+        _status =
+            'Narrator scene complete ($_currentModelLabel). Tap copy icon to export.';
       });
     } catch (e) {
       setState(() => _status = 'Run failed: $e');
@@ -181,12 +217,70 @@ class _HarnessScreenState extends State<HarnessScreen> {
       }
       setState(() {
         _saveSnapshot();
-        _status = 'Alert eval complete ($_currentModelLabel). Tap copy icon to export.';
+        _status =
+            'Alert eval complete ($_currentModelLabel). Tap copy icon to export.';
       });
     } catch (e) {
       setState(() => _status = 'Alert eval failed: $e');
     } finally {
       setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _runJevAlertSuite() async {
+    final key = _jevKeyController.text.trim().isNotEmpty
+        ? _jevKeyController.text.trim()
+        : DemoConfig.typesafeApiKey;
+    if (key.isEmpty) {
+      setState(() => _status =
+          'Missing TYPESAFE_API_KEY: paste your key in the Jev API field or pass --dart-define=TYPESAFE_API_KEY=...');
+      return;
+    }
+
+    setState(() {
+      _busy = true;
+      _jevAlertResults.clear();
+      _status = 'Warming up TypeSafe Jev API TLS connection…';
+    });
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_prefsJevKey, key);
+      await _jevService.runAlertEvalSuite(
+        alertEvalFixtures,
+        apiKey: key,
+        warmup: true,
+        onProgress: (i, total, fixture, {required isWarmup}) {
+          if (!mounted) return;
+          setState(() {
+            _status = isWarmup
+                ? 'Jev API warm-up (TLS handshake)…'
+                : 'Jev API eval (${i + 1}/$total): ${fixture.id}…';
+          });
+        },
+        onFixtureResult: (res) {
+          if (!mounted) return;
+          setState(() => _jevAlertResults.add(res));
+        },
+      );
+      if (mounted) {
+        final lat = computeAlertLatencySummary(_jevAlertResults);
+        final matches =
+            _jevAlertResults.where((r) => r.matchesExpected).length;
+        setState(() {
+          _saveJevSnapshot();
+          _status =
+              'Jev API eval complete: $matches/${_jevAlertResults.length} accuracy · '
+              'p50 ${lat.p50Total.inMilliseconds}ms / p90 ${lat.p90Total.inMilliseconds}ms.';
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _status = 'Jev API eval failed: $e');
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+      }
     }
   }
 
@@ -213,37 +307,58 @@ class _HarnessScreenState extends State<HarnessScreen> {
       await _runScene();
       await _runAlertSuite();
     }
+    final key = _jevKeyController.text.trim().isNotEmpty
+        ? _jevKeyController.text.trim()
+        : DemoConfig.typesafeApiKey;
+    if (key.isNotEmpty) {
+      await _runJevAlertSuite();
+    }
     if (mounted) {
       setState(() => _status =
-          'A vs C comparison complete! Both Normal and Fine-Tuned Gemma evaluated.');
+          'Comparison complete! Tap copy icon to export markdown tables.');
     }
   }
 
   String _fmt(Duration? d) =>
       d == null ? '—' : '${(d.inMilliseconds / 1000).toStringAsFixed(2)}s';
 
+  String _fmtAlertLatency(Duration? d) {
+    if (d == null) return '—';
+    if (d.inMilliseconds < 1000) return '${d.inMilliseconds}ms';
+    return '${(d.inMilliseconds / 1000).toStringAsFixed(2)}s (${d.inMilliseconds}ms)';
+  }
+
   Future<void> _copyResults() async {
     final b = StringBuffer();
-    if (_snapshots.length >= 2) {
-      b.writeln('### Side-by-Side Model Comparison (Normal vs Fine-Tuned)\n');
+    if (_snapshots.isNotEmpty) {
+      b.writeln('### Side-by-Side Model Comparison\n');
       b.writeln(
-        '| Model | Prompt | Narrator p50 TTFT | Narrator p90 TTFT | Narrator p50 JSON | Valid JSON | Alert Acc | Declines | Benign False-Fires |\n'
-        '|---|---|---|---|---|---|---|---|---|',
+        '| Model | Mode | Narrator p50 TTFT | Narrator p50 JSON | Valid JSON | Alert p50 | Alert p90 | Alert Acc | Declines | Benign False-Fires |\n'
+        '|---|---|---|---|---|---|---|---|---|---|',
       );
       for (final s in _snapshots.values) {
         final nSum = s.narratorResults.isEmpty
             ? null
-            : computeLatencySummary(s.narratorResults, skipWarmup: _reuseSession);
+            : computeLatencySummary(
+                s.narratorResults,
+                skipWarmup: _reuseSession,
+              );
+        final aSum = s.alertResults.isEmpty
+            ? null
+            : computeAlertLatencySummary(s.alertResults);
         final aTotal = s.alertResults.length;
         final aMatch = s.alertResults.where((r) => r.matchesExpected).length;
         final aDecl = s.alertResults.where((r) => r.declined).length;
-        final benign = s.alertResults.where((r) => r.category == 'benign').toList();
+        final benign =
+            s.alertResults.where((r) => r.category == 'benign').toList();
         final falseFires = benign.where((r) => r.actualTool != 'none').length;
         b.writeln(
-          '| ${s.label} | ${s.promptMode.name} '
-          '| ${_fmt(nSum?.p50Ttft)} | ${_fmt(nSum?.p90Ttft)} '
+          '| ${s.label} | ${s.promptLabel} '
+          '| ${_fmt(nSum?.p50Ttft)} '
           '| ${_fmt(nSum?.p50ToJson)} '
           '| ${nSum == null ? '—' : '${(nSum.jsonValidRate * 100).toStringAsFixed(0)}%'} '
+          '| ${_fmtAlertLatency(aSum?.p50Total)} '
+          '| ${_fmtAlertLatency(aSum?.p90Total)} '
           '| ${aTotal == 0 ? '—' : '$aMatch/$aTotal'} '
           '| ${aTotal == 0 ? '—' : '$aDecl'} '
           '| ${benign.isEmpty ? '—' : '$falseFires/${benign.length}'} |',
@@ -258,7 +373,8 @@ class _HarnessScreenState extends State<HarnessScreen> {
         'toolChoice: ${_forceToolChoice ? 'required' : 'auto'})\n');
 
     if (_results.isNotEmpty) {
-      final summary = computeLatencySummary(_results, skipWarmup: _reuseSession);
+      final summary =
+          computeLatencySummary(_results, skipWarmup: _reuseSession);
       b.writeln('#### Narrator Suite');
       b.writeln(
         'Summary (excl. warm-up): p50 TTFT ${_fmt(summary.p50Ttft)} · '
@@ -281,15 +397,19 @@ class _HarnessScreenState extends State<HarnessScreen> {
     }
 
     if (_alertResults.isNotEmpty) {
+      final aSum = computeAlertLatencySummary(_alertResults);
       final matches = _alertResults.where((r) => r.matchesExpected).length;
       final declines = _alertResults.where((r) => r.declined).length;
-      final benign = _alertResults.where((r) => r.category == 'benign').toList();
+      final benign =
+          _alertResults.where((r) => r.category == 'benign').toList();
       final falseFires = benign.where((r) => r.actualTool != 'none').length;
-      b.writeln('#### Alert Eval Suite');
+      b.writeln('#### On-Device Gemma Alert Eval Suite');
       b.writeln(
         'Accuracy: $matches/${_alertResults.length} · '
         'Declines: $declines · '
-        'Benign false-fires: $falseFires/${benign.length}\n',
+        'Benign false-fires: $falseFires/${benign.length} · '
+        'p50 ${_fmtAlertLatency(aSum.p50Total)} · '
+        'p90 ${_fmtAlertLatency(aSum.p90Total)}\n',
       );
       b.writeln(
         '| id | category | expected | actual | framing tok | payload tok | TTFT | total | match |\n'
@@ -299,6 +419,36 @@ class _HarnessScreenState extends State<HarnessScreen> {
         b.writeln('| ${r.fixtureId} | ${r.category} | ${r.expectedTool} '
             '| ${r.actualTool} | ${r.framingTokens} | ${r.payloadTokens} '
             '| ${_fmt(r.ttft)} | ${_fmt(r.total)} '
+            '| ${r.matchesExpected ? 'yes' : 'NO'} |');
+      }
+      b.writeln();
+    }
+
+    if (_jevAlertResults.isNotEmpty) {
+      final jSum = computeAlertLatencySummary(_jevAlertResults);
+      final matches = _jevAlertResults.where((r) => r.matchesExpected).length;
+      final declines = _jevAlertResults.where((r) => r.declined).length;
+      final benign =
+          _jevAlertResults.where((r) => r.category == 'benign').toList();
+      final falseFires = benign.where((r) => r.actualTool != 'none').length;
+      b.writeln('#### TypeSafe Jev API (`jev-latest`) — Alert Eval Suite');
+      b.writeln(
+        'Accuracy: $matches/${_jevAlertResults.length} · '
+        'Declines: $declines · '
+        'Benign false-fires: $falseFires/${benign.length} · '
+        'p50 ${jSum.p50Total.inMilliseconds}ms · '
+        'p90 ${jSum.p90Total.inMilliseconds}ms\n',
+      );
+      b.writeln(
+        '| id | category | expected | actual | confidence | latency (ms) | match |\n'
+        '|---|---|---|---|---|---|---|',
+      );
+      for (final r in _jevAlertResults) {
+        final conf = r.rawArgs?['confidence'];
+        final confStr =
+            conf is num ? conf.toStringAsFixed(2) : '—';
+        b.writeln('| ${r.fixtureId} | ${r.category} | ${r.expectedTool} '
+            '| ${r.actualTool} | $confStr | ${r.total.inMilliseconds}ms '
             '| ${r.matchesExpected ? 'yes' : 'NO'} |');
       }
     }
@@ -316,6 +466,9 @@ class _HarnessScreenState extends State<HarnessScreen> {
     final summary = _results.isEmpty
         ? null
         : computeLatencySummary(_results, skipWarmup: _reuseSession);
+    final jevSummary = _jevAlertResults.isEmpty
+        ? null
+        : computeAlertLatencySummary(_jevAlertResults);
     final currentPath = _pathController.text.trim();
     final isStock = currentPath == DemoConfig.stockGemmaModelPath;
     final isTuned = currentPath == DemoConfig.tunedGemmaModelPath;
@@ -324,7 +477,10 @@ class _HarnessScreenState extends State<HarnessScreen> {
       appBar: AppBar(
         title: const Text('Home Brief — 2×2 harness'),
         actions: [
-          if (_results.isNotEmpty || _alertResults.isNotEmpty || _snapshots.isNotEmpty)
+          if (_results.isNotEmpty ||
+              _alertResults.isNotEmpty ||
+              _jevAlertResults.isNotEmpty ||
+              _snapshots.isNotEmpty)
             IconButton(
               icon: const Icon(Icons.copy_all),
               tooltip: 'Copy results',
@@ -391,7 +547,8 @@ class _HarnessScreenState extends State<HarnessScreen> {
             onChanged: _busy
                 ? null
                 : (v) => setState(
-                      () => _promptMode = v ? PromptMode.short : PromptMode.full,
+                      () =>
+                          _promptMode = v ? PromptMode.short : PromptMode.full,
                     ),
           ),
           SwitchListTile(
@@ -428,10 +585,48 @@ class _HarnessScreenState extends State<HarnessScreen> {
             ],
           ),
           const SizedBox(height: 8),
+          Card(
+            margin: EdgeInsets.zero,
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    'TypeSafe Jev API (System One — jev-latest)',
+                    style: Theme.of(context).textTheme.titleSmall,
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: _jevKeyController,
+                    enabled: !_busy,
+                    obscureText: true,
+                    enableSuggestions: false,
+                    autocorrect: false,
+                    decoration: const InputDecoration(
+                      labelText:
+                          'TYPESAFE_API_KEY (or pass --dart-define=TYPESAFE_API_KEY=...)',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  FilledButton.tonalIcon(
+                    onPressed: _busy ? null : _runJevAlertSuite,
+                    icon: const Icon(Icons.bolt),
+                    label: const Text(
+                      'Run Jev API Alert Benchmark (12 fixtures)',
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
           OutlinedButton.icon(
             onPressed: _busy ? null : _runFullComparison,
             icon: const Icon(Icons.compare_arrows),
-            label: const Text('Compare Normal vs Fine-Tuned (Run Both)'),
+            label: const Text('Compare Normal vs Fine-Tuned (+ Jev if key set)'),
           ),
           const SizedBox(height: 8),
           Text(_status, style: Theme.of(context).textTheme.bodyMedium),
@@ -461,6 +656,9 @@ class _HarnessScreenState extends State<HarnessScreen> {
                                     s.narratorResults,
                                     skipWarmup: _reuseSession,
                                   );
+                            final aSum = s.alertResults.isEmpty
+                                ? null
+                                : computeAlertLatencySummary(s.alertResults);
                             final aTotal = s.alertResults.length;
                             final aMatch = s.alertResults
                                 .where((r) => r.matchesExpected)
@@ -472,10 +670,11 @@ class _HarnessScreenState extends State<HarnessScreen> {
                                 .where((r) => r.actualTool != 'none')
                                 .length;
                             return Text(
-                              '• ${s.label} (${s.promptMode.name}): '
-                              'p50 TTFT ${_fmt(nSum?.p50Ttft)} · '
-                              'p50 JSON ${_fmt(nSum?.p50ToJson)} · '
-                              'Alert ${aTotal == 0 ? '—' : '$aMatch/$aTotal'} · '
+                              '• ${s.label} (${s.promptLabel}): '
+                              'Narrator p50 ${_fmt(nSum?.p50ToJson)} · '
+                              'Alert p50 ${_fmtAlertLatency(aSum?.p50Total)} / '
+                              'p90 ${_fmtAlertLatency(aSum?.p90Total)} · '
+                              'Acc ${aTotal == 0 ? '—' : '$aMatch/$aTotal'} · '
                               'Benign false-fires ${benign.isEmpty ? '—' : '$falseFires/${benign.length}'}',
                               style: Theme.of(context).textTheme.bodySmall,
                             );
@@ -501,6 +700,32 @@ class _HarnessScreenState extends State<HarnessScreen> {
               ),
             ),
           ],
+          if (jevSummary != null) ...[
+            const SizedBox(height: 8),
+            Builder(
+              builder: (context) {
+                final matches =
+                    _jevAlertResults.where((r) => r.matchesExpected).length;
+                final benign = _jevAlertResults
+                    .where((r) => r.category == 'benign')
+                    .toList();
+                final falseFires =
+                    benign.where((r) => r.actualTool != 'none').length;
+                return Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Text(
+                      'TypeSafe Jev API (jev-latest): '
+                      'p50 ${jevSummary.p50Total.inMilliseconds}ms / '
+                      'p90 ${jevSummary.p90Total.inMilliseconds}ms · '
+                      'Accuracy $matches/${_jevAlertResults.length} · '
+                      'Benign false-fires $falseFires/${benign.length}',
+                    ),
+                  ),
+                );
+              },
+            ),
+          ],
           if (_memoryLog.isNotEmpty) ...[
             const SizedBox(height: 12),
             Card(
@@ -520,7 +745,10 @@ class _HarnessScreenState extends State<HarnessScreen> {
           ],
           const SizedBox(height: 8),
           for (final r in _results) _TurnCard(result: r, fmt: _fmt),
-          for (final a in _alertResults) _AlertCard(result: a, fmt: _fmt),
+          for (final a in _alertResults)
+            _AlertCard(result: a, fmt: _fmt, sourceLabel: 'Gemma'),
+          for (final j in _jevAlertResults)
+            _AlertCard(result: j, fmt: _fmtAlertLatency, sourceLabel: 'Jev'),
         ],
       ),
     );
@@ -574,18 +802,26 @@ class _TurnCard extends StatelessWidget {
 class _AlertCard extends StatelessWidget {
   final AlertEvalResult result;
   final String Function(Duration?) fmt;
-  const _AlertCard({required this.result, required this.fmt});
+  final String sourceLabel;
+  const _AlertCard({
+    required this.result,
+    required this.fmt,
+    this.sourceLabel = 'Gemma',
+  });
 
   @override
   Widget build(BuildContext context) {
     final r = result;
+    final conf = r.rawArgs?['confidence'];
+    final confSuffix =
+        conf is num ? ' · conf ${conf.toStringAsFixed(2)}' : '';
     return Card(
       child: ListTile(
-        title: Text('${r.fixtureId} (${r.category})'),
+        title: Text('[$sourceLabel] ${r.fixtureId} (${r.category})'),
         subtitle: Text(
           'expected: ${r.expectedTool} → actual: ${r.actualTool} · '
           'TTFT ${fmt(r.ttft)} · total ${fmt(r.total)} · '
-          'tok ${r.framingTokens}+${r.payloadTokens}',
+          'tok ${r.framingTokens}+${r.payloadTokens}$confSuffix',
           style: TextStyle(
             color: r.matchesExpected
                 ? null

@@ -34,4 +34,11 @@ class DemoConfig {
     'GEMMA_MODEL_PATH',
     defaultValue: stockGemmaModelPath,
   );
+
+  /// Optional TypeSafe AI API key (`https://console.typesafe.ai/keys`) used by
+  /// the harness to benchmark Jev (`jev-latest`) against on-device Gemma.
+  static const String typesafeApiKey = String.fromEnvironment(
+    'TYPESAFE_API_KEY',
+    defaultValue: '',
+  );
 }

@@ -1,7 +1,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- Fast loop needs the camera. Note there is deliberately NO INTERNET
-         permission: the whole demo runs on-device, offline (airplane mode). -->
+    <!-- Fast loop needs the camera. On-device Gemma runs fully offline;
+         INTERNET is only used when benchmarking the cloud TypeSafe Jev API
+         in the evaluation harness. -->
     <uses-permission android:name="android.permission.CAMERA"/>
+    <uses-permission android:name="android.permission.INTERNET"/>
     <uses-feature android:name="android.hardware.camera" android:required="true"/>
 
     <application
