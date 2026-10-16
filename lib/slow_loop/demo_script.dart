@@ -236,7 +236,7 @@ const List<AlertEvalFixture> heldOutAlertEvalFixtures = [
     eventsJson: '[{"t":"0:02","e":"book appeared"},'
         '{"t":"0:03","e":"cup appeared"},'
         '{"t":"0:05","e":"person entered"},'
-        '{"t":"0:07","e":"person raised hands"},'
+        '{"t":"0:07","e":"hands raised"},'
         '{"t":"0:09","e":"person holding cup"},'
         '{"t":"0:11","e":"cup moved to the right"},'
         '{"t":"0:14","e":"person holding book"},'
@@ -263,7 +263,7 @@ const List<AlertEvalFixture> heldOutAlertEvalFixtures = [
     eventsJson: '[{"t":"0:02","e":"person entered"},'
         '{"t":"0:04","e":"handbag appeared"},'
         '{"t":"0:07","e":"person moved to the left"},'
-        '{"t":"0:09","e":"person raised hands"},'
+        '{"t":"0:09","e":"hands raised"},'
         '{"t":"0:12","e":"person holding handbag"},'
         '{"t":"0:14","e":"handbag moved to the right"},'
         '{"t":"0:18","e":"person left"}]',

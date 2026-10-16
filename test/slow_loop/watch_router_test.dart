@@ -4,7 +4,7 @@ import 'package:home_brief/slow_loop/demo_script.dart';
 import 'package:home_brief/slow_loop/watch_router.dart';
 
 void main() {
-  test('demoScene and alertEvalFixtures use only valid EventDiffer vocabulary strings', () {
+  test('demoScene, alertEvalFixtures, and heldOutAlertEvalFixtures use only valid EventDiffer vocabulary strings', () {
     final validPattern = RegExp(
       r'^(person entered|person left|person moved closer|person moved away|'
       r'hands raised|person sat|person stood up|'
@@ -21,7 +21,8 @@ void main() {
       }
     }
     expect(alertEvalFixtures.length, greaterThanOrEqualTo(12));
-    for (final fixture in alertEvalFixtures) {
+    expect(heldOutAlertEvalFixtures.length, greaterThanOrEqualTo(6));
+    for (final fixture in [...alertEvalFixtures, ...heldOutAlertEvalFixtures]) {
       final events = jsonDecode(fixture.eventsJson) as List<dynamic>;
       for (final raw in events) {
         final ev = (raw as Map)['e'] as String;
