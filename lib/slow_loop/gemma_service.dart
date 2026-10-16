@@ -7,9 +7,10 @@ import 'package:flutter_gemma/flutter_gemma.dart';
 import 'demo_script.dart';
 
 /// Controls whether Gemma receives the verbose stock instructions (~1,000
-/// tokens including full tool schemas) or the compact ~40-token prompt contract
-/// that the LoRA-tuned model was trained on.
-enum PromptMode { full, short }
+/// tokens including full tool schemas), the compact ~40-token prompt contract
+/// that the LoRA-tuned model was trained on, or the criteria-matched rulebook
+/// (`PromptMode.criteria`, ~240 estimated tokens) identical to `JevService`.
+enum PromptMode { full, short, criteria }
 
 /// Approximate token split separating static instruction/tool framing from the
 /// dynamic JSON event payload (`~4 chars/token` heuristic for SentencePiece).
@@ -223,6 +224,29 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
   /// `assets/prompts/prompt_contract.json` (`short_watch_system`).
   static const shortWatchSystemPrompt =
       'Home watch agent. Reply JSON only: {"tool_call":{"name":"send_sms","arguments":{"message":"..."}}} if watched item removed, {"tool_call":{"name":"send_email","arguments":{"subject":"...","body":"..."}}} if watched item left behind when person left, or {"action":"none"} if benign.';
+
+  /// Criteria-matched watch system prompt using the exact same decision
+  /// rulebook as `JevService.questionDefinition` (~240 estimated tokens) and
+  /// choice-only JSON output (`send_sms` | `send_email` | `none`) so on-device
+  /// Gemma is evaluated on the identical criteria and output work as Jev.
+  static const criteriaWatchSystemPrompt =
+      'Given watched_items and the chronological camera_event_log, which '
+      'watch alert action should be triggered at the end of the log? '
+      'Reply JSON only with {"action":"send_sms"}, {"action":"send_email"}, '
+      'or {"action":"none"}:\n'
+      "- send_sms: An explicit '<item> removed' event occurred for a watched "
+      'item (in watched_items) and that item did NOT have a later '
+      "'<item> appeared' event. ('person holding <item>' without "
+      "'<item> removed' is NOT removal.)\n"
+      "- send_email: The log ends with 'person left' while a watched item (in "
+      "watched_items) that had '<item> appeared' never had an explicit "
+      "'<item> removed' event (meaning the item is still on the table when "
+      "the person left, even if 'person holding <item>' occurred earlier).\n"
+      '- none: Normal/benign activity: no watched item was removed (only '
+      "unwatched items were removed, or a watched item had '<item> removed' "
+      "followed by '<item> appeared'), AND the person did not leave a watched "
+      'item behind (either the person is still in the room, or no watched '
+      "item remained unremoved when 'person left').";
 
   /// The one tool the exit check exposes. Gemma decides *whether* to call it
   /// and writes the message itself — no alert copy is hardcoded anywhere.
@@ -495,18 +519,28 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
   }) async {
     final model = _model;
     final items = fixture.watchedItems.join(', ');
-    final sys = promptMode == PromptMode.short
-        ? shortWatchSystemPrompt
-        : 'You are a home security & assistant agent. Call send_sms if a '
+    final sys = switch (promptMode) {
+      PromptMode.short => shortWatchSystemPrompt,
+      PromptMode.criteria => criteriaWatchSystemPrompt,
+      PromptMode.full =>
+        'You are a home security & assistant agent. Call send_sms if a '
             'watched item was taken, call send_email if the person left a '
             'watched item behind on the table, or reply {"action":"none"} '
-            'if the activity is normal.';
-    final userPayload = promptMode == PromptMode.short
-        ? 'Watched: $items. Events: ${fixture.eventsJson}'
-        : 'Watched item(s): $items. Camera event log: ${fixture.eventsJson}. '
+            'if the activity is normal.',
+    };
+    final userPayload = switch (promptMode) {
+      PromptMode.short => 'Watched: $items. Events: ${fixture.eventsJson}',
+      PromptMode.criteria =>
+        'watched_items: ${jsonEncode(fixture.watchedItems)}\n'
+            'camera_event_log: ${fixture.eventsJson}',
+      PromptMode.full =>
+        'Watched item(s): $items. Camera event log: ${fixture.eventsJson}. '
             'Decide whether to call send_sms (item taken), send_email '
-            '(item left behind when person left), or take no action.';
-    final useJsonContract = promptMode == PromptMode.short && !forceToolChoice;
+            '(item left behind when person left), or take no action.',
+    };
+    final useJsonContract =
+        (promptMode == PromptMode.short || promptMode == PromptMode.criteria) &&
+            !forceToolChoice;
     final framingText = useJsonContract
         ? sys
         : '$sys ${jsonEncode([_smsTool.parameters, _emailTool.parameters])}';
@@ -550,6 +584,14 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
       final actual = call.toolName ?? 'none';
       final declined =
           fixture.expectedTool != 'none' && actual == 'none';
+      debugPrint(
+        '[alert-eval] mode=${promptMode.name} ${fixture.id} (${fixture.category}): '
+        'expected=${fixture.expectedTool} actual=$actual '
+        'match=${actual == fixture.expectedTool} '
+        'ttft=${call.ttft?.inMilliseconds ?? -1}ms '
+        'total=${total.inMilliseconds}ms '
+        'framingTok=${split.framingTokens} payloadTok=${split.payloadTokens}',
+      );
       return AlertEvalResult(
         fixtureId: fixture.id,
         category: fixture.category,
@@ -933,9 +975,9 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
   }
 }
 
-/// Parses a JSON `{"tool_call":{"name":"...","arguments":{...}}}` payload
-/// emitted via `TextResponse` when the fine-tuned model outputs its SFT JSON
-/// format directly. Returns null for `{"action":"none"}` or incomplete text.
+/// Parses a JSON `{"tool_call":{"name":"...","arguments":{...}}}` or
+/// choice-only `{"action":"send_sms"|"send_email"}` payload emitted via
+/// `TextResponse`. Returns null for `{"action":"none"}` or incomplete text.
 ({String toolName, Map<String, dynamic>? args})? parseToolCallFromText(
     String text) {
   final start = text.indexOf('{');
@@ -958,6 +1000,10 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
                     : null),
           );
         }
+      }
+      final action = decoded['action']?.toString();
+      if (action == 'send_sms' || action == 'send_email') {
+        return (toolName: action!, args: const <String, dynamic>{});
       }
     }
   } catch (_) {}

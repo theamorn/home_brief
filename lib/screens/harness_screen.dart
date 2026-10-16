@@ -215,10 +215,27 @@ class _HarnessScreenState extends State<HarnessScreen> {
         );
         setState(() => _alertResults.add(res));
       }
+      final lat = computeAlertLatencySummary(_alertResults);
+      final matches = _alertResults.where((r) => r.matchesExpected).length;
+      final benign =
+          _alertResults.where((r) => r.category == 'benign').toList();
+      final falseFires = benign.where((r) => r.actualTool != 'none').length;
+      final posRecall = _alertResults
+          .where((r) => r.expectedTool != 'none' && r.matchesExpected)
+          .length;
+      debugPrint(
+        '[alert-eval] SUMMARY model=$_currentModelLabel mode=${_promptMode.name} '
+        'accuracy=$matches/${_alertResults.length} '
+        'benign_false_fires=$falseFires/${benign.length} '
+        'positive_recall=$posRecall/8 '
+        'p50Ttft=${lat.p50Ttft.inMilliseconds}ms '
+        'p50Total=${lat.p50Total.inMilliseconds}ms '
+        'p90Total=${lat.p90Total.inMilliseconds}ms',
+      );
       setState(() {
         _saveSnapshot();
         _status =
-            'Alert eval complete ($_currentModelLabel). Tap copy icon to export.';
+            'Alert eval complete ($_currentModelLabel · ${_promptMode.name}): $matches/${_alertResults.length} acc.';
       });
     } catch (e) {
       setState(() => _status = 'Alert eval failed: $e');
@@ -560,17 +577,38 @@ class _HarnessScreenState extends State<HarnessScreen> {
             value: _reuseSession,
             onChanged: _busy ? null : (v) => setState(() => _reuseSession = v),
           ),
-          SwitchListTile(
-            title: const Text('Short prompt mode (~40 tok framing)'),
-            subtitle: const Text(
-                'Off = full stock prompt (~1000 tok) · On = compact student contract'),
-            value: _promptMode == PromptMode.short,
-            onChanged: _busy
-                ? null
-                : (v) => setState(
-                      () =>
-                          _promptMode = v ? PromptMode.short : PromptMode.full,
-                    ),
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                const Text('Prompt mode:'),
+                ChoiceChip(
+                  label: const Text('Full (~183 tok)'),
+                  selected: _promptMode == PromptMode.full,
+                  onSelected: _busy
+                      ? null
+                      : (_) => setState(() => _promptMode = PromptMode.full),
+                ),
+                ChoiceChip(
+                  label: const Text('Short (~70 tok)'),
+                  selected: _promptMode == PromptMode.short,
+                  onSelected: _busy
+                      ? null
+                      : (_) => setState(() => _promptMode = PromptMode.short),
+                ),
+                ChoiceChip(
+                  label: const Text('Criteria (~240 tok, Jev-matched)'),
+                  selected: _promptMode == PromptMode.criteria,
+                  onSelected: _busy
+                      ? null
+                      : (_) =>
+                          setState(() => _promptMode = PromptMode.criteria),
+                ),
+              ],
+            ),
           ),
           SwitchListTile(
             title: const Text('Force ToolChoice.required in Alert Eval'),

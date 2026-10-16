@@ -3,9 +3,50 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:home_brief/slow_loop/demo_script.dart';
+import 'package:home_brief/slow_loop/gemma_service.dart';
 import 'package:home_brief/slow_loop/jev_service.dart';
+import 'package:home_brief/slow_loop/watch_router.dart';
 
 void main() {
+  test('Deterministic WatchRouter achieves 12/12 accuracy on alertEvalFixtures', () {
+    for (final fixture in alertEvalFixtures) {
+      final rawEvents = (jsonDecode(fixture.eventsJson) as List)
+          .cast<Map<String, dynamic>>()
+          .map((m) => m.map((k, v) => MapEntry(k, v.toString())))
+          .toList();
+      final decision = evaluateScriptedWatchTurn(
+        watchMode: WatchMode.auto,
+        events: rawEvents,
+        watchlist: fixture.watchedItems.toSet(),
+        scriptedPresent: <String>{},
+      );
+      final actualTool = switch (decision) {
+        WatchUnifiedCandidate(:final taken) when taken.isNotEmpty => 'send_sms',
+        WatchUnifiedCandidate(:final leftBehind) when leftBehind.isNotEmpty =>
+          'send_email',
+        _ => 'none',
+      };
+      expect(
+        actualTool,
+        fixture.expectedTool,
+        reason: 'Fixture ${fixture.id} expected ${fixture.expectedTool}',
+      );
+    }
+  });
+
+  test('parseToolCallFromText supports choice-only action JSON for PromptMode.criteria', () {
+    expect(
+      parseToolCallFromText('{"action":"send_sms"}')?.toolName,
+      'send_sms',
+    );
+    expect(
+      parseToolCallFromText('{"action":"send_email"}')?.toolName,
+      'send_email',
+    );
+    expect(parseToolCallFromText('{"action":"none"}'), isNull);
+    expect(isActionNoneJson('{"action":"none"}'), isTrue);
+  });
+
   test('buildRequestPayload formats state and choice question for /v1/systemone', () {
     final fixture = alertEvalFixtures.first; // theft_phone_grab
     final payload = JevService.buildRequestPayload(fixture);

@@ -266,7 +266,7 @@ class JevService {
       category: fixture.category,
       expectedTool: fixture.expectedTool,
       actualTool: actual,
-      ttft: elapsed,
+      ttft: null,
       total: elapsed,
       framingTokens: split.framingTokens,
       payloadTokens: split.payloadTokens,
