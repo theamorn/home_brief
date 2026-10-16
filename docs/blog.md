@@ -6,22 +6,22 @@ From synthetic JSON datasets and LoRA training in Google Colab to .litertlm int4
 
 ## 1. The Story: Why 3–4 Seconds Made Me Curious About Fine-Tuning
 
-In my last demo building Home Brief—an On-Device AI home monitoring app that runs YOLO + MoveNet (30 FPS camera vision) and Gemma 4 E2B (a local language model) entirely on an Android phone—Gemma took around 3 to 4 seconds to answer.
+In my last demo building Home Brief—an On-Device AI home monitoring app that runs EfficientDet-Lite4 + ML Kit BlazePose (capturing 30 FPS camera frames and running object + pose detection at ~120 ms per frame in a background isolate, up to ~15 FPS) and Gemma 4 E2B (a local language model) entirely on an Android phone—Gemma took around 3.5 seconds to answer on watch alerts.
 
-Now, for a background home monitor, waiting 3 to 4 seconds before announcing that an item was taken or left behind is actually fine. A table monitor can afford a few seconds before sending an SMS or email.
+Now, for a background home monitor, waiting 3 to 4 seconds before announcing that an item was taken or left behind is actually fine. A table monitor can afford a few seconds before opening an SMS or email.
 
 But as an app developer, it made me curious:
 - What if we want a local On-Device LLM to be used in a more interactive, real-time use case? Can it be faster?
-- Can it return valid JSON more consistently? With the stock model, sometimes it ignored my instruction to reply in JSON or refused to call a tool—which meant my app had to wait for another round (or run a fallback prompt) just to get usable JSON data.
-- And when I let the stock model choose between sending a theft SMS, sending a forgotten-item email, or doing nothing, it cried wolf 100% of the time on harmless movements (like picking up my own phone at the desk and putting it back down).
+- Can we get structured JSON decisions without native tool-calling overhead or fallback prompts?
+- And when I let the stock model choose between sending a theft SMS, sending a forgotten-item email, or doing nothing using native function calling, it cried wolf 100% of the time (4/4) on harmless movements (like picking up my own phone at the desk and putting it back down).
 
-Then I read articles claiming that Fine-Tuning is the secret to making small models faster, stricter with JSON, and smarter without needing a huge prompt. I even checked Google's official Gemma tuning documentation:
+Then I read articles claiming that Fine-Tuning is the secret to making small models faster and more accurate without needing a long prompt. I also checked Google's official Gemma tuning documentation:
 https://ai.google.dev/gemma/docs/tune
 
 Looks easy, right? Load the model, feed it some examples, run a few lines of Python in Google Colab, and you are done!
-Except there is a catch: that guide is written for ML engineers running models on cloud servers—not for mobile developers who actually need the model to run on a phone! When you finish Google's tuning tutorial, you are left with a 9.6 GB folder of Python/HuggingFace weights sitting on a cloud server, whereas a real Flutter mobile app needs a single compressed 2.5 GB .litertlm file that runs on an Android phone's GPU.
+Except there is a catch: the tuning guide is a framework-agnostic overview of training weights in Python—and while Google also has a LiteRT-LM "Deploy from Safetensors" guide for converting checkpoints to mobile, getting a brand-new Gemma 4 E2B checkpoint from a 9.6 GB HuggingFace folder in Colab into a working ~2.5 GB .litertlm GPU file on an Android phone still hit several practical roadblocks on Colab.
 
-So I decided to find the missing bridge myself: fine-tune Gemma 4 E2B in Google Colab, figure out how to convert and compress it for mobile, and put both Normal Gemma 4 and my Fine-Tuned Gemma 4 onto the same Android phone to see if fine-tuning actually helps.
+So I decided to test the whole pipeline for real: fine-tune Gemma 4 E2B in Google Colab, convert and quantize it for mobile, and put both Normal Gemma 4 and my Fine-Tuned Gemma 4 onto the same Android phone (Oppo Find N3 / CPH2499) to see what actually happens—including where prompt engineering alone beats a naive fine-tune!
 
 ---
 
@@ -30,31 +30,31 @@ So I decided to find the missing bridge myself: fine-tune Gemma 4 E2B in Google 
 I am not a data engineer or a machine-learning researcher, so before touching any Python scripts, I broke the process down into plain English.
 
 ### Key Terms You Will See (In Plain Words)
-- Tokens: Small chunks of text (roughly 1 word ≈ 1.3 tokens). Every word in your prompt and every word in the model's reply costs tokens.
-- Prefill (measured as TTFT — Time To First Token): The "reading" phase. When your app sends a prompt, the model has to read all your input tokens before it can type the very first word of its reply. TTFT is how long you wait for that first character to appear.
-- Decode (measured as toJson): The "typing" phase. Once the first token appears, the model writes the JSON reply one token at a time. On a phone, typing speed is limited by how fast mobile RAM can feed the model's weights into the GPU for each new word.
-- KV Cache (Key-Value Cache): The model's short-term memory inside an open chat session. If you keep the chat session open, Gemma remembers the system instructions it read on Turn 0 so it doesn't have to re-read them on Turn 1, Turn 2, and Turn 3.
-- LoRA Fine-Tuning (Low-Rank Adaptation): Retraining all 2 billion numbers inside Gemma 4 from scratch would require expensive cloud servers. Instead, LoRA freezes the original Gemma 4 model and trains a tiny "adapter" layer on top—like sticking a small post-it note of new habits onto the model. Once training finishes in Google Colab, we merge that post-it note back into the original numbers (W_merged = W_base + ΔW). That means a fine-tuned model has zero extra parameters and the exact same structure as the stock model.
-- Quantization (bf16 vs. int4): Shrinking the precision of the 2 billion numbers ("weights") inside Gemma's brain so a 9.6 GB cloud model fits into ~2.5 GB on a phone.
+- Tokens: Small chunks of text. In our benchmark harness (GemmaService.estimateTokenSplit), we estimate token counts at roughly 4 characters per token ((chars / 4).ceil()). Every word in your prompt and every word in the model's reply costs tokens.
+- Prefill (measured as TTFT — Time To First Token): The "reading" phase. When your app sends a prompt, the model has to process all your input tokens before it can emit the very first token of its reply. TTFT is how long you wait from sending the request until that first token arrives.
+- End-to-End Time to JSON (measured as toJson) and Decode: Once the first token appears, the model generates ("decodes") the JSON reply one token at a time. In our harness, toJson is the total time from the start of the request until the closing "}" of valid JSON arrives—so pure decode ("typing") time is roughly toJson minus TTFT. On a phone, decode speed is limited by how fast mobile RAM can feed the model's weights into the GPU for each new token, and by how many tokens the model writes.
+- KV Cache (Key-Value Cache): The model's short-term memory inside an open chat session. If you keep the chat session open, Gemma remembers the system instructions it processed on Turn 0 so it doesn't have to re-process them on Turn 1, Turn 2, and Turn 3.
+- LoRA Fine-Tuning (Low-Rank Adaptation): Gemma 4 E2B has 2.3 billion effective parameters and 5.1 billion total parameters (once you include its large Per-Layer Embeddings lookup table). Retraining all 5.1 billion numbers from scratch would require big cloud servers. Instead, LoRA freezes the original Gemma 4 model and trains a tiny "adapter" layer on top—like sticking a small post-it note of new habits onto the model. Once training finishes in Google Colab, we merge that post-it note back into the original weights (W_merged = W_base + ΔW). That means a fine-tuned model has zero extra parameters and the exact same architecture as the stock model.
+- Quantization (bf16 vs. int4): Shrinking the precision of the 5.1 billion numbers ("weights") inside Gemma's checkpoint so a 9.6 GB cloud checkpoint fits into ~2.5 GB on a phone.
 
 #### Deep Dive: Quantization (bf16 vs. int4) — What Is the Benefit of bf16, and What Do We Lose in int4?
 
-Think of Gemma's brain as a spreadsheet of 2 billion decimal numbers. Quantization is simply how many digits of precision we keep for each number—like measuring with a high-precision digital caliper (bf16) versus a simple pocket ruler with 16 marks (int4).
+Think of Gemma's checkpoint as a table of 5.1 billion decimal numbers (5.1 billion × 2 bytes ≈ 9.6 GB in 16-bit bf16). Quantization is simply how many bits of precision we store for each weight—like measuring with a fine digital caliper (16-bit bf16) versus a simple pocket ruler with 16 marks per group of weights (4-bit int4).
 
-Here is a concrete example. Suppose one weight inside Gemma's brain has the exact value 0.142857:
-- bf16 (Brain Float 16 — 16 bits per number, 65,536 possible values): Stores the number as a fine-grained decimal like 0.1426. Across 2 billion weights, the model takes 9.6 GB of disk space.
-- int4 (4-bit Integer — 4 bits per number, only 16 possible buckets from -8 to +7): Rounds that decimal to the nearest of just 16 coarse steps on a ruler—for example, 0.15. Across 2 billion weights, the file shrinks by 75% down to ~2.40–2.54 GiB.
+Here is a concrete example. Suppose one weight inside Gemma has the decimal value 0.142857:
+- bf16 (Brain Float 16 — 16 bits per number): Stores the number as a floating-point value (0.142578, or ~0.1426, with a step size of ~0.00098 near 0.14). Across all 5.1 billion parameters, the HuggingFace checkpoint takes 9.6 GB on disk.
+- int4 (4-bit Integer — 4 bits per weight, only 16 possible buckets from -8 to +7 per quantization block): Rounds weights to the nearest of 16 coarse steps inside its block. Across the model, compressing the heavy linear and embedding weights to 4-bit shrinks the mobile bundle down to ~2.40–2.54 GiB.
 
-Why do we need bf16 at all? What is the benefit of bf16 over int4?
-1. You need bf16 to train (learn): When you fine-tune a model in Google Colab, the model learns by making tiny adjustments to its weights after each example—say, nudging 0.1426 up by +0.0003 to become 0.1429. Over hundreds of steps, those tiny +0.0003 nudges add up to new knowledge. If you tried to train directly on an int4 ruler (where the marks are spaced 0.10 apart, like 0.10, 0.20, 0.30), a tiny +0.0003 nudge would simply round back down to 0.10 every single time, and the model would learn nothing! That is why we must load and merge our model in 16-bit bf16 (9.6 GB) in Google Colab first.
-2. Nuance on open-ended tasks: Because bf16 keeps fine decimal precision, it is slightly better at subtle tasks like multi-step math, creative poetry, or recalling rare trivia.
+Why do we use bf16 in Google Colab? What is the benefit of bf16 over int4?
+1. Clean LoRA merging for LiteRT-LM export: During training, the trainable LoRA adapter weights and optimizer states (AdamW) are tracked in high precision (32-bit fp32 / 16-bit bf16) so tiny gradient updates can accumulate smoothly over hundreds of steps. While you can train a LoRA adapter on top of a 4-bit base model in Python using QLoRA (bitsandbytes), Google's litert-torch mobile converter cannot export bitsandbytes 4-bit layers directly—so loading and merging the model in clean 16-bit bf16 (9.6 GB) in Colab gives us standard PyTorch weights that export cleanly to .litertlm.
+2. Nuance on open-ended tasks: Because 16-bit weights keep finer numeric resolution than 4-bit weights, the unquantized checkpoint preserves slightly more nuance on complex open-ended tasks like multi-step math, creative writing, or rare trivia.
 
 What do we lose when we compress bf16 down to int4 for the phone?
-- What we lose (Precision / "Quantization Noise"): Rounding 2 billion numbers onto a 16-step ruler introduces small rounding errors. If you ask an int4 model to write a complex essay, do tricky math, or guess vague instructions from a tiny prompt, it has slightly less nuance than the 9.6 GB bf16 cloud model.
-- What we gain (Fits in Phone RAM + 4× Faster Memory Bandwidth): A 9.6 GB bf16 model won't even fit in RAM on most phones, and on a mobile GPU, typing speed (decode) is limited by how fast RAM can feed weights into the GPU for each new word. Compressing from 16-bit (bf16) down to 4-bit (int4, ~2.5 GiB) shrinks memory traffic by 4×, letting the phone type out full JSON replies in ~1.1 to 1.5 seconds!
+- What we lose (Precision / "Quantization Noise"): Rounding billions of weights onto a 16-step grid introduces small rounding errors. On subtle or open-ended prompts, a 4-bit model has slightly less numeric precision than the 9.6 GB bf16 checkpoint.
+- What we gain (Fits in Phone RAM + ~4× Less Weight Data to Move per Token): A 9.6 GB bf16 checkpoint is too large for most phones, and on a mobile GPU, typing speed (decode) is bottlenecked by memory traffic: for every token Gemma generates, the phone must stream the active weights from RAM into the GPU. Compressing the main weights from 16-bit down to 4-bit (~2.40–2.54 GiB) means the phone moves roughly 4× less weight data per token, allowing full JSON replies in ~1.18 to 1.55 seconds (median)!
 
 ### Step 1: Generating the Dataset from Our Own App Code
-Usually, fine-tuning is painful because you have to collect thousands of examples. But in Home Brief, Gemma never reads random text from the user. It only reads the JSON output of our camera differ (EventDiffer in lib/fast_loop/event_differ.dart), which can only emit 12 short phrases:
+Usually, fine-tuning is painful because you have to collect thousands of examples. But in Home Brief, Gemma never reads random text from the user. It only reads the JSON output of our camera differ (EventDiffer in lib/fast_loop/event_differ.dart), which emits 12 event phrase templates combined with the 80 COCO object labels and left/center/right spatial zones:
 
 ```json
 [
@@ -66,21 +66,21 @@ Usually, fine-tuning is painful because you have to collect thousands of example
 ]
 ```
 
-Because those 12 phrases are a closed list, we wrote a small Python script (tools/finetune/generate_dataset.py) to generate 1,000 realistic camera episodes (800 for training, 200 for testing) across four situations:
+Because those event templates and COCO object names form a closed vocabulary, we wrote a Python script (tools/finetune/generate_dataset.py) to generate 1,000 synthetic camera episodes (800 for training, 200 for testing) across four situations:
 1. Routine activity: Someone walks in, sits down, and uses an unwatched coffee cup.
 2. Theft (send_sms): A watched item (like a phone or laptop) is picked up and removed.
 3. Forgotten item (send_email): Someone leaves the room while their watched item is still sitting on the table.
 4. Harmless movement (none): Tricky false-alarm cases—like the owner picking up their phone and setting it back down while staying at the desk.
 
-Because the model learns these rules during training, we shrunk the instructions we send at runtime (PromptMode.short) by roughly 70%:
-- Live Narrator instructions: 136 tokens (PromptMode.full) → 35 tokens (PromptMode.short, -74%)
-- Watch Alert instructions: 183 tokens + native tool schemas (PromptMode.full) → 70 tokens (PromptMode.short, -62%, plain JSON contract)
+To test whether shorter instructions could cut latency, we also defined a compact prompt mode (PromptMode.short) that shrinks the framing instructions by roughly 62%–74% (using our ~4 chars/token estimator):
+- Live Narrator instructions: ~136 estimated tokens (PromptMode.full) → ~35 estimated tokens (PromptMode.short, -74%)
+- Watch Alert instructions: ~183 estimated tokens (53-token system instruction + ~130 tokens of native tool parameter schemas in PromptMode.full) → ~70 estimated tokens (PromptMode.short, -62%, plain JSON contract)
 
 Here is what those two prompts actually look like side by side in our Flutter app (lib/slow_loop/gemma_service.dart):
 
-#### Example A: Live Narrator Prompt (136 tokens → 35 tokens, -74%)
+#### Example A: Live Narrator Prompt (~136 est. tokens → ~35 est. tokens, -74%)
 
-Full Version (PromptMode.full — 136 tokens):
+Full Version (PromptMode.full — ~136 estimated tokens):
 ```text
 You are a home security narrator. A camera's object and pose detectors send
 you JSON arrays of new timestamped events every few seconds.
@@ -91,18 +91,19 @@ Reply ONLY with single-line compact JSON, nothing else, no markdown:
 Example reply: {"brief":"Someone is reading at the table.","notable":false,"note":""}
 ```
 
-Short Version (PromptMode.short — 35 tokens):
+Short Version (PromptMode.short — ~35 estimated tokens):
 ```text
 Home brief narrator. Reply JSON only: {"brief":"<1 short sentence>","notable":false,"note":""} (set notable:true and note only if unusual).
 ```
 
-What we removed and why it works:
-- In the Full Version, we had to explain the whole backstory ("A camera's object and pose detectors send you JSON arrays..."), beg the model not to use markdown ("nothing else, no markdown"), explain every JSON key inside angle brackets, and give a full Example reply line.
-- In the Short Version, we cut 101 tokens of explanation. Every time you open a fresh session, the phone's GPU has to read (prefill) the system prompt before typing the first character. Cutting 74% of those tokens dropped our cold startup wait (Warm-up TTFT) from 1.27s down to 0.84s on Stock Gemma and 0.72s on Fine-Tuned Gemma.
+What we removed and how it behaves:
+- In the Full Version, we explain the camera backstory, forbid markdown, explain every JSON key inside angle brackets, and provide a concrete Example reply ("Someone is reading at the table.").
+- In the Short Version, we cut ~101 estimated tokens of explanation. On the very first turn when a session opens (Cold Warm-up), the phone's GPU has to read (prefill) the system prompt before emitting the first token—so cutting 74% of those tokens dropped our single-run Cold Warm-up TTFT from 1.27s down to 0.84s on Stock Gemma (and 0.72s on Fine-Tuned Gemma).
+- However, as we will see in Section 3, once the session is warmed up and kept in the KV cache, Stock Gemma actually ran faster on subsequent turns with the Full Version (1.18s vs 1.55s) because the Full Version's explicit example kept its replies more concise!
 
-#### Example B: Watch Alert Prompt (183 tokens + Native Tool Schemas → 70 tokens, -62%)
+#### Example B: Watch Alert Prompt (~183 est. tokens with Native Tool Schemas → ~70 est. tokens, -62%)
 
-Full Version (PromptMode.full — 183 tokens + C++ Native Tool Schemas):
+Full Version (PromptMode.full — ~183 estimated tokens: ~53-token instruction + ~130 tokens of Native Tool Schemas):
 ```text
 System Instruction:
 You are a home security & assistant agent. Call send_sms if a watched item was taken, call send_email if the person left a watched item behind on the table, or reply {"action":"none"} if the activity is normal.
@@ -141,7 +142,7 @@ User Message:
 Watched item(s): cell phone. Camera event log: [{"t":"0:02","e":"person entered"},...]. Decide whether to call send_sms (item taken), send_email (item left behind when person left), or take no action.
 ```
 
-Short Version (PromptMode.short — 70 tokens, Plain JSON Contract, Zero Native Tools):
+Short Version (PromptMode.short — ~70 estimated tokens, Plain JSON Contract, Zero Native Tools):
 ```text
 System Instruction:
 Home watch agent. Reply JSON only: {"tool_call":{"name":"send_sms","arguments":{"message":"..."}}} if watched item removed, {"tool_call":{"name":"send_email","arguments":{"subject":"...","body":"..."}}} if watched item left behind when person left, or {"action":"none"} if benign.
@@ -151,119 +152,120 @@ Watched: cell phone. Events: [{"t":"0:02","e":"person entered"},...]
 ```
 
 What we removed and why it works:
-1. No verbose JSON Schema boilerplate (183 tokens → 70 tokens): Instead of sending nested JSON Schema definitions (type: object, properties, required, and long parameter descriptions), we show the exact 3 JSON output templates in a single sentence.
-2. No C++ FST Grammar compilation tax: When you register native Tool objects (supportsFunctionCalls: true) in flutter_gemma, the LiteRT-LM C++ engine compiles a massive 278,612-state Finite-State Transducer (FST) grammar rulebook on the phone before generating the reply—and biases the model toward calling a tool even when nothing bad happened. Switching to the 70-token plain JSON contract in PromptMode.short skips that C++ tool-grammar step completely, cutting alert time from ~3.50 seconds down to 1.13–1.18 seconds!
+1. Fewer framing tokens (~183 est. tokens → ~70 est. tokens) and no C++ FST Grammar compilation: When you register native Tool objects (supportsFunctionCalls: true) in flutter_gemma, the LiteRT-LM C++ engine spends ~541 ms compiling a 278,612-state Finite-State Transducer (FST) grammar on the phone before generating tokens, bringing total prefill/setup time (TTFT) to ~1.30s (compared to 0.80s in PromptMode.short).
+2. Avoiding forced tool-call bias on harmless events: Even with ToolChoice.auto, native tool declarations biased Stock Gemma into calling a tool on 10 of 12 fixtures (including 4/4 harmless movements), which also meant spending ~2.20s decoding full SMS or email paragraphs. Switching Stock Gemma to the 70-token plain JSON contract cut false alarms from 4/4 (100%) down to 1/4 (25%) and reduced median alert time from ~3.50s to 1.18s (3.0× faster)!
 
-#### Wait—What Is the Benefit of PromptMode.full, and If We Fine-Tune the Model, Do We Need a Prompt at All?
+#### Wait—What Is the Benefit of PromptMode.full, and If We Fine-Tune the Model, Why Keep a Prompt at All?
 
-You might wonder: if PromptMode.short is all about speed, what was the benefit of PromptMode.full in the first place? And if we fine-tune those rules inside the model, why do we still send a 35-token prompt instead of zero prompt?
+You might wonder: if PromptMode.short is shorter, what is the benefit of PromptMode.full? And if we fine-tune our rules into the model, why do we still send a 35-to-70-token prompt at runtime?
 
-1. What is the benefit of PromptMode.full? (Rule accuracy on an untrained model)
-Think of Stock Normal Gemma as a smart new employee on their very first day who has never seen your app before. PromptMode.full is the 2-page training manual you hand them on Day 1:
-- It explains what the input data is ("A camera's object and pose detectors send you JSON arrays...").
-- It explains the detailed business rules for every field—for example, in PromptMode.full, we explicitly tell Gemma that the note field must be a "short log entry including the time, else empty string", and we give a full Example reply.
-When you take Stock Normal Gemma and strip away PromptMode.full (switching to PromptMode.short), Stock Gemma still gets the outer JSON keys right (brief, notable, note), but it loses the detailed rules you deleted—for example, it has to guess whether to include the timestamp in the note field, or when to stay quiet on a borderline camera movement.
+1. What is the benefit of PromptMode.full? (Clearer in-context rules and examples for an untrained model)
+Think of Stock Normal Gemma as a smart new employee on their first day who has never seen your app before. PromptMode.full gives the model explicit context, detailed field rules (for example, telling it that note should include the timestamp, or giving an exact Example reply), and a concrete target sentence length. On a persistent chat session where the system prompt is only read once at startup (KV cache), those extra tokens cost nothing on later turns and actually helped Stock Gemma write tighter, faster narrator replies (1.18s median toJson in PromptMode.full vs 1.55s in PromptMode.short).
 
-2. If we fine-tune those rules into the model, could we use NO prompt at all (0 tokens)?
-Yes—almost!
-- When you can use ZERO prompt (0 tokens): If your model only ever does ONE single job in your entire app (for example, only Live Narrator, never Watch Alerts), you can train it on raw camera events ([{"t":"0:02","e":"person entered"}]) with 0 system prompt tokens, and it will automatically reply with {"brief":...} every time!
-- Why we still send a tiny prompt in Home Brief (Two Reasons):
-  First, one model is doing two different jobs ("Mode Switcher") plus dynamic variables: in Home Brief, the exact same Gemma 4 model acts as both the Live Narrator and the Watch Alert agent, AND it needs to know which item the user tapped to watch right now (for example, Watched: cell phone, laptop). If we sent zero prompt and only passed [{"t":"0:02","e":"person entered"}], the model would not know whether you want a Narrator summary or a Watch Alert, or which item is being watched!
-  Second, for a fair benchmark against Stock Gemma: for our fine-tuned model alone, we could have shrunk the prompt all the way down to a 3-token trigger tag like "Narrator:" or "Watch: cell phone". We kept the 35-token / 70-token PromptMode.short so that Stock Normal Gemma (which has not been fine-tuned) could still see the JSON keys in our side-by-side comparison!
+2. Why did we keep PromptMode.short (~35 / ~70 tokens) instead of using zero prompt?
+- First and most importantly: a fine-tuned model must be called with the exact prompt format it was trained on. Because our training file (train.jsonl) used those exact PromptMode.short system strings byte for byte, changing the prompt at runtime (for example, to an empty string or a 3-token tag) without retraining would break the input pattern the adapter learned.
+- Second, one model is doing two different jobs ("Mode Switcher") plus dynamic variables: in Home Brief, the same Gemma 4 model acts as both the Live Narrator and the Watch Alert agent, AND it needs to know which items the user tapped to watch right now (Watched: cell phone, laptop). Even if you retrained the model with minimal tags, you would still need a short task prefix and the dynamic watchlist in the prompt.
+- Third, using the same PromptMode.short string allowed us to run Stock Normal Gemma and Fine-Tuned Gemma on the exact same prompt in our benchmark harness.
 
 ### Step 2: Training and Exporting in Google Colab
 In Google Colab (using a single L4 GPU), the pipeline runs in three stages:
-1. Load google/gemma-4-E2B-it (9.6 GB in 16-bit bf16) from HuggingFace and train a rank-16 LoRA adapter for 3 epochs on our 800 JSON examples (~8 minutes).
+1. Load google/gemma-4-E2B-it (9.6 GB in 16-bit bf16) from HuggingFace and train a rank-16 LoRA adapter for 3 epochs on our 800 JSON examples (~8–10 minutes).
 2. Merge the LoRA adapter back into the base model (merge_and_unload()) so the fine-tuned model adds 0 extra parameters.
-3. Convert the merged PyTorch model into a single Android .litertlm bundle quantized to 4-bit (int4, 2.54 GiB) so it matches the 2.40 GiB Stock Gemma 4 E2B model on the phone.
+3. Convert the merged PyTorch model into an Android .litertlm bundle quantized with Google's int4 recipe (2.54 GiB) to compare against the 2.40 GiB Stock Gemma 4 E2B model on the phone.
 
 ---
 
 ## 3. What I Found Out After Trying to Fine-Tune Gemma 4 from HuggingFace
 
-Tutorials make fine-tuning look like a 20-line script. In reality, taking Gemma 4 from HuggingFace to an Android phone taught me three major lessons I never expected:
+Tutorials make fine-tuning look like a 20-line script. In reality, taking Gemma 4 from HuggingFace to an Android phone—and benchmarking it honestly against Stock Gemma—taught me three major lessons:
 
-### Finding 1: Training in Colab Took 10 Minutes—Converting to Android .litertlm Took 6 Bug Fixes
-The LoRA training itself was fast, but Gemma 4 E2B has a brand-new architecture, and converting a HuggingFace checkpoint into a working Android GPU .litertlm bundle hit six undocumented roadblocks (which we automated in tools/finetune/export_litertlm.sh and tools/finetune/verify_bundle.py):
-1. Gemma 4 wraps its text layers inside a custom container called Gemma4ClippableLinear, and its vision/audio towers share the same layer names (q_proj, v_proj). Standard LoRA configs crash unless you walk the model tree and target only the inner torch.nn.Linear layers of the text model.
+### Finding 1: Training in Colab Took ~8–10 Minutes—Converting to Android .litertlm Hit 6 Practical Gotchas
+While Google's official LiteRT-LM documentation includes a "Deploy from Safetensors" section (covering flags like --externalize_embedder and chat-template overrides), running the end-to-end LoRA training + .litertlm GPU conversion for Gemma 4 E2B on Google Colab still required working through six practical gotchas (which we automated in tools/finetune/train_lora.py, tools/finetune/export_litertlm.sh, and tools/finetune/verify_bundle.py):
+1. Gemma 4 wraps its text layers inside a custom container called Gemma4ClippableLinear, and its vision/audio towers share the same layer names (q_proj, v_proj). Standard LoRA configs fail unless you walk the model tree and target only the inner torch.nn.Linear layers of the text model.
 2. You cannot export 4-bit QLoRA (bitsandbytes) weights directly to LiteRT; you must merge LoRA into clean 16-bit weights first.
-3. Passing --experimental_lightweight_conversion saves Colab RAM, but silently breaks OpenCL GPU acceleration on Android. Instead, we used Converter V2 (tf-nightly) and ran each submodel conversion in a separate subprocess so Colab's 52 GB RAM never ran out.
-4. Gemma 4 E2B uses Per-Layer Embeddings (PLE)—a massive lookup table (tf_lite_per_layer_embedder) that feeds extra vocabulary data into every layer. You must pass --externalize_embedder or the bundle breaks.
-5. HuggingFace's default Gemma 4 chat template uses Python .get() calls that crash LiteRT-LM's C++ engine on Android, and transformers 5.x omits the raw SentencePiece tokenizer.model file unless you bundle it explicitly.
-6. You must quantize all three internal submodels (embedder, per_layer_embedder, and prefill_decode) together from the same checkpoint to int4 so the final bundle is ~2.54 GiB and runs at full GPU speed.
+3. Passing --experimental_lightweight_conversion saves Colab RAM, but silently breaks OpenCL GPU acceleration on Android. Instead, we used Converter V2 (tf-nightly) and ran each submodel conversion in a separate subprocess so Colab's 52 GB RAM did not run out.
+4. Gemma 4 E2B uses Per-Layer Embeddings (PLE)—a large lookup table (tf_lite_per_layer_embedder) that feeds extra vocabulary data into every layer—requiring --externalize_embedder during conversion.
+5. HuggingFace's default Gemma 4 chat template uses Python .get() calls that crash LiteRT-LM's C++ Jinja engine on Android, and transformers 5.x omits the raw SentencePiece tokenizer.model file unless you bundle it explicitly.
+6. All three internal submodels (embedder, per_layer_embedder, and prefill_decode) must be exported and quantized together from the same checkpoint. Note also that the public open-source ai-edge-torch converter produces slightly different internal submodel sizes than Google's stock 2.40 GiB bundle (our exported prefill_decode is 1,106 MB vs 780 MB in stock, and embedder is 198 MB vs 99 MB, for a 2.54 GiB total bundle).
 
-### Finding 2: The Plot Twist — Normal Gemma + Short Prompt Gave 85% of the Speedup for Free!
-Before testing my fine-tuned model, I tested what happens if I simply give the Short Prompt (PromptMode.short, 35–70 tokens, plain JSON output instead of native C++ tool declarations) to Stock Normal Gemma (2.40 GiB int4).
-To my surprise:
-- Alert turnaround on Stock Normal Gemma dropped from ~3.50s all the way down to 1.18s!
-- Cold startup time (Warm-up TTFT) on Stock Normal Gemma dropped from 1.27s down to 0.84s!
-- JSON validity stayed at 100% (5/5), and false alarms on harmless movements dropped from 100% (4/4) down to 25% (1/4)!
+### Finding 2: The Plot Twist — Stock Gemma + Prompt Engineering Beat Our Fine-Tuned Model!
+Before looking at the fine-tuned model, look at what happened on Stock Normal Gemma (2.40 GiB) just by tuning how we prompt it:
+- On Watch Alerts (where every alert opens a fresh session), switching Stock Gemma from PromptMode.full (native C++ FST tools) to PromptMode.short (plain JSON contract) dropped median alert time from ~3.50s down to 1.18s (3.0× faster—capturing 98% of the latency reduction between 3.50s and 1.13s!), cut Cold Warm-up TTFT from 1.27s to 0.84s (78% of the warm-up reduction), reduced harmless false alarms from 4/4 (100%) to 1/4 (25%), and kept overall accuracy at 6/12 (50%).
+- On the Continuous Narrator (where the chat session stays open in the KV cache), Stock Gemma with PromptMode.full was actually the fastest configuration of all in steady state: 0.18s p50 TTFT and 1.18s p50 toJson (faster than both Stock + PromptMode.short at 0.31s / 1.55s and Fine-Tuned + PromptMode.short at 0.25s / 1.47s), while writing natural, descriptive sentences on every turn!
 
-Why did Normal Gemma speed up so much without any fine-tuning?
-Because in the original 3.50-second alert path, over 2 seconds was spent reading a long 183-token prompt and compiling a 278,612-state C++ Finite-State Transducer (FST) grammar for native tool calling. Simply shortening the prompt and asking for plain JSON text gave us 85% of the speed improvement for free.
+Why?
+- In the original ~3.50-second alert path, ~1.30s was spent before the first token (including 541 ms compiling the 278,612-state C++ FST tool grammar plus prompt prefill), and the remaining ~2.20s was spent decoding full SMS and email tool arguments because native tool declarations pushed the 2B model into calling a tool on almost every turn.
+- And in the Continuous Narrator, once the 136-token system prompt is cached on Turn 0, keeping the fuller instructions and concrete example in PromptMode.full costs zero extra prefill on Turns 1–5 while helping Stock Gemma write tighter replies.
 
-### Finding 3: Training Data Traps (Why Small Models Get Stuck or Too Brief)
-Testing the fine-tuned model on real phone scenarios exposed two training-data traps that synthetic benchmarks usually hide:
-1. Single-turn training vs. Multi-turn chat: Our training file (train.jsonl) taught the model using single-turn examples (1 prompt → 1 JSON reply). Because the live Narrator in the app reuses an open multi-turn chat session (Turn 1 → Turn 2 → Turn 3), the fine-tuned model became overly brief on later turns ("New events received"), whereas Stock Normal Gemma wrote fuller natural-language sentences.
-2. Grading the question instead of the answer (Loss Masking): In our first training run, 50% of watch examples had the exact same harmless target string ({"action":"none"}), and the trainer calculated loss across the prompt tokens as well as the answer tokens. That made the model overly cautious on zero-shot test alerts. Masking the prompt tokens (labels = -100 so the trainer only grades the JSON answer) and balancing the three alert classes 1:1:1 (send_sms, send_email, none) in tools/finetune/train_lora.py and tools/finetune/generate_dataset.py fixed the training pipeline, while our on-device WatchRouter (lib/slow_loop/watch_router.dart) ensures real theft/forgot alerts never drop.
+### Finding 3: How Naive Fine-Tuning Backfired (Mode Collapse on Alerts & Degenerate Multi-Turn Briefs)
+When we benchmarked our Fine-Tuned Gemma 4 model (Model C, 2.54 GiB) on the phone, the surface numbers looked tempting at first glance (1.13s alert p50, 0/4 false alarms, 1.47s narrator p50 toJson)—but inspecting the actual outputs revealed two major training-data failures:
+
+1. Alert Mode Collapse (Why 0/4 False Alarms Came with 0/8 Recall and 4/12 Overall Accuracy):
+   On the 12 Watch Alert test cases (4 Theft, 4 Forgot, 4 Harmless), our fine-tuned model achieved 0/4 false alarms on harmless movements ONLY because it replied {"action":"none"} on all 12 cases! That meant it missed all 8 real theft/forgot alerts (0/8 positive recall, 4/12 = 33% overall accuracy, compared to 6/12 = 50% on Stock Gemma).
+   Why did it collapse to {"action":"none"}?
+   In our first training dataset, 50% of watch examples had the exact same 17-character target string ({"action":"none"}), whereas the send_sms (25%) and send_email (25%) examples varied by item name and timestamp—and our training script computed loss over the prompt tokens as well as the answer tokens. A 3-epoch LoRA run latched onto the single most frequent exact string ({"action":"none"}).
+   Even worse, that mode collapse artificially flattered its 1.13s alert latency: because our Dart stream stops as soon as the closing "}" arrives, outputting the 17-character {"action":"none"} takes far fewer decode tokens than writing a real SMS or email body!
+
+2. Single-turn training vs. Multi-turn chat (Degenerate 2-Word Narrator Briefs):
+   Our training file (train.jsonl) taught the model using single-turn examples (1 prompt → 1 JSON reply). When the live Narrator in the app reused an open multi-turn chat session across 5 turns, the fine-tuned model degraded into generic 2-to-3-word placeholder strings ("New events received", "Event update", "Multiple events detected") instead of describing what the person did. Its slightly lower toJson time compared to Stock + PromptMode.short (1.47s vs 1.55s) came from writing 2-word strings instead of full sentences—not from faster hardware execution (in fact, prefill FLOPs are identical for the same 35-token prompt, and any small TTFT differences between 0.25s and 0.31s reflect single-run noise and submodel packaging differences between the 2.40 GiB and 2.54 GiB bundles).
+
+We subsequently updated our training scripts in the repo (tools/finetune/train_lora.py and tools/finetune/generate_dataset.py) to mask prompt tokens with labels = -100 and balance watch classes 1:1:1 (send_sms, send_email, none), and updated DemoScreen (lib/screens/demo_screen.dart) so that when WatchRouter (lib/slow_loop/watch_router.dart) spots a candidate removal or forgotten item in auto mode and the model replies none, DemoScreen falls back to the dedicated theft/forgot check rather than dropping the alert. However, the benchmark tables below reflect the actual on-device numbers from our exported Model C bundle before re-running Colab training.
 
 ---
 
-## 4. Summary: Normal Gemma 4 vs. My Fine-Tuned Gemma 4 (int4 Apples-to-Apples)
+## 4. Summary: Normal Gemma 4 vs. My Fine-Tuned Gemma 4 (On-Device Benchmark Data)
 
-All numbers below were measured on the same physical Android phone (CPH2499, Android 16, GPU backend, --release build) using the in-app 2×2 benchmark harness:
-- Normal Gemma (Model A — Stock): /data/local/tmp/gemma-4-e2b.litertlm (2.40 GiB, int4)
-- Fine-Tuned Gemma (Model C — LoRA): /data/local/tmp/gemma-4-e2b-tuned.litertlm (2.54 GiB, int4)
+All numbers below were measured on the same physical Android phone (Oppo Find N3 / CPH2499, Android 16, GPU backend, --release build) using the in-app 2×2 benchmark harness:
+- Normal Gemma (Model A — Stock): /data/local/tmp/gemma-4-e2b.litertlm (2.40 GiB; prefill_decode 780 MB, embedder 99 MB)
+- Fine-Tuned Gemma (Model C — LoRA): /data/local/tmp/gemma-4-e2b-tuned.litertlm (2.54 GiB; prefill_decode 1,106 MB, embedder 198 MB)
+
+(Note: Framing token counts are character/4 estimates. Warm-up TTFT is a single cold turn, and p90 across 5 narrator turns equals the slowest of the 5 turns. toJson is end-to-end time from request start to valid JSON close.)
 
 ### Table 1: Continuous Narrator Suite (5-Turn Open Chat Session with KV Cache)
 
-| Model | Runtime Prompt Mode | Instruction (Framing) Tokens | Cold Warm-up TTFT | Steady-State p50 TTFT | Steady-State p90 TTFT | Steady-State p50 toJson | Steady-State p90 toJson | Valid JSON % |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| Normal Gemma (2.40 GiB int4) | PromptMode.full (Long Prompt) | 136 tok | 1.27s | 0.18s | 0.26s | 1.18s | 1.48s | 100% (5/5) |
-| Normal Gemma (2.40 GiB int4) | PromptMode.short (Short Prompt) | 35 tok (-74%) | 0.84s (-34%) | 0.31s | 0.37s | 1.55s | 1.67s | 100% (5/5) |
-| Fine-Tuned Gemma (2.54 GiB int4) | PromptMode.short (Short Prompt) | 35 tok (-74%) | 0.72s (-43%) | 0.25s (-19% vs Stock short) | 0.27s (-27% vs Stock short) | 1.47s (-5% vs Stock short) | 1.53s (-8% vs Stock short) | 100% (5/5) |
+| Model | Runtime Prompt Mode | Est. Framing Tokens | Cold Warm-up TTFT (1 run) | Steady-State p50 TTFT | Steady-State p90 (max) TTFT | Steady-State p50 toJson | Steady-State p90 (max) toJson | Valid JSON % & Output Quality |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| Normal Gemma (2.40 GiB) | PromptMode.full (Long Prompt) | ~136 tok | 1.27s | 0.18s (Fastest) | 0.26s | 1.18s (Fastest) | 1.48s | 100% (5/5) — Full descriptive sentences |
+| Normal Gemma (2.40 GiB) | PromptMode.short (Short Prompt) | ~35 tok (-74%) | 0.84s (-34%) | 0.31s | 0.37s | 1.55s | 1.67s | 100% (5/5) — Full descriptive sentences |
+| Fine-Tuned Gemma (2.54 GiB) | PromptMode.short (Short Prompt) | ~35 tok (-74%) | 0.72s (-43%) | 0.25s | 0.27s | 1.47s | 1.53s | 100% (5/5) — Degenerate 2-word briefs ("Event update") |
 
 ### Table 2: Watch Alert Suite (12 Test Cases: 4 Theft, 4 Forgot, 4 Harmless — Fresh Session per Alert)
 
-| Model | Runtime Prompt Mode | Instruction (Framing) Tokens | Alert p50 TTFT | Alert p50 Total Time | Harmless False Alarms (4) |
-|---|---|---:|---:|---:|---:|
-| Normal Gemma (2.40 GiB int4) | PromptMode.full (Long Prompt + C++ FST Tools) | 183 tok | ~1.30s | ~3.50s | 4/4 (100% false alarm!) |
-| Normal Gemma (2.40 GiB int4) | PromptMode.short (Short Prompt + Plain JSON) | 70 tok (-62%) | 0.80s | 1.18s | 1/4 (25% false alarm) |
-| Fine-Tuned Gemma (2.54 GiB int4) | PromptMode.short (Short Prompt + Plain JSON) | 70 tok (-62%) | 0.77s | 1.13s (3.1× faster) | 0/4 (0% false alarm) |
+| Model | Runtime Prompt Mode | Est. Framing Tokens | Alert p50 TTFT | Alert p50 Total Time | Overall Accuracy (12) | Harmless False Alarms (4) | Positive Alert Recall (8) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Normal Gemma (2.40 GiB) | PromptMode.full (Long Prompt + C++ FST Tools) | ~183 tok (53 sys + 130 schema) | ~1.30s | ~3.50s | 6/12 (50%) | 4/4 (100% false alarm) | 6/8 (75%) |
+| Normal Gemma (2.40 GiB) | PromptMode.short (Short Prompt + Plain JSON) | ~70 tok (-62%) | 0.80s | 1.18s (3.0× faster) | 6/12 (50%) | 1/4 (25% false alarm) | 3/8 (38%) |
+| Fine-Tuned Gemma (2.54 GiB) | PromptMode.short (Short Prompt + Plain JSON) | ~70 tok (-62%) | 0.77s | 1.13s (3.1× faster, always outputs "none") | 4/12 (33%) | 0/4 (0% false alarm) | 0/8 (0% — collapsed to "none") |
 
-### Side-by-Side Summary: Where Each One Wins on PromptMode.short
+### Side-by-Side Summary: Stock Gemma vs. Our First Fine-Tuned Gemma
 
-| Category | Normal Gemma (2.40 GiB int4, Short Prompt) | Fine-Tuned Gemma (2.54 GiB int4, Short Prompt) | Winner |
+| Category | Normal Gemma (2.40 GiB Stock) | Fine-Tuned Gemma (2.54 GiB LoRA) | Winner & Why |
 |---|---|---|---|
-| Cold Warm-up Wait (TTFT) | 0.84s | 0.72s | Fine-Tuned (-14% faster) |
-| Steady-State Narrator TTFT (p50 / p90) | 0.31s / 0.37s | 0.25s / 0.27s | Fine-Tuned (-19% to -27% faster) |
-| Steady-State Full JSON Time (p50 / p90) | 1.55s / 1.67s | 1.47s / 1.53s | Fine-Tuned (-5% to -8% faster) |
-| Watch Alert Turnaround (p50) | 1.18s (down from 3.50s) | 1.13s (down from 3.50s) | Tie (~3.1× faster than Long Prompt) |
-| JSON Output Reliability | 100% (5/5) | 100% (5/5) | Tie |
-| Harmless False-Alarm Rate (4 cases) | 25% (1/4) (down from 100%) | 0% (0/4) | Fine-Tuned (Zero false alarms) |
-| Custom Domain Formatting (note field) | Has to guess rules removed from prompt | Learned rules in weights | Fine-Tuned |
-| Multi-turn Narrative Sentence Richness | Full natural sentences across all 5 turns | Shorter/terse on turns 1–5 (unless trained on multi-turn rows) | Normal Gemma |
-| Engineering Effort | 10 minutes (change Dart prompt string) | ~1 day (dataset + Colab LoRA + .litertlm int4 export) | Normal Gemma |
+| Best Steady-State Narrator Speed (p50 TTFT / toJson) | 0.18s / 1.18s (with PromptMode.full + KV cache) | 0.25s / 1.47s (with PromptMode.short) | Normal Gemma (+KV cache & fuller prompt) |
+| Multi-turn Narrative Sentence Quality | Natural scene descriptions across all 5 turns | Degraded to 2-word placeholders ("Event update") | Normal Gemma (single-turn training hurt multi-turn chat) |
+| Watch Alert Turnaround (p50, PromptMode.short) | 1.18s (down from ~3.50s — 3.0× faster) | 1.13s (only because it always wrote 17-char {"action":"none"}) | Normal Gemma (98% of the speedup while still writing real alerts) |
+| Watch Alert Overall Accuracy (12 cases) | 6/12 (50%) in both Full and Short modes | 4/12 (33% — 0/4 false alarms, but 0/8 positive recall) | Normal Gemma (Fine-Tuned model collapsed to "none") |
+| Valid JSON Formatting Rate | 100% (5/5) in both Full and Short modes | 100% (5/5) | Tie (Stock Gemma already formatted JSON 100% of the time) |
+| Engineering Effort | 10 minutes (prompt engineering + KV cache) | ~1 day (synthetic data + Colab LoRA + .litertlm export) | Normal Gemma |
 
 ---
 
 ## 5. Conclusion: Is Fine-Tuning Gemma 4 Worth It for On-Device AI?
 
-After going through the entire journey—generating synthetic data, training LoRA in Google Colab, solving the 6 LiteRT-LM conversion traps, exporting to int4, and benchmarking both models on a real phone—here is my honest conclusion for fellow developers:
+After going through the entire journey—generating synthetic data, training LoRA in Google Colab, working through the 6 LiteRT-LM conversion gotchas, and running honest benchmarks on a real phone—here is my takeaway for fellow mobile developers:
 
-### 1. If You Just Want It to Be Quick → Shortening Your Prompt Is Enough
-If your only goal is to get Gemma 4 E2B from 3.5 seconds down to ~1.1–1.5 seconds and get clean JSON without retries, you do NOT need to fine-tune right away.
-- Replace native C++ tool declarations with a plain JSON example in your prompt.
-- Cut your system instructions down to 35–70 tokens (PromptMode.short).
-- Keep your chat session open (KV cache) for continuous tasks.
-That alone gives you ~85% of the speedup (3.50s → 1.18s) on the stock model you already downloaded, with zero Colab training or conversion headaches.
+### 1. Start with Prompt Engineering + KV Caching on Stock Gemma (It Won Our Benchmark!)
+Before you spend a day in Google Colab, look at what Stock Gemma 4 E2B (2.40 GiB) achieved with zero fine-tuning:
+- For continuous multi-turn tasks (like our Live Narrator), keeping the chat session open (KV cache) with a clear, well-written prompt (PromptMode.full) gave us our fastest steady-state speed (0.18s TTFT, 1.18s to valid JSON), 100% valid JSON, and the best sentence quality.
+- For single-shot decisions (like our Watch Alerts), replacing native C++ tool schemas with a compact 70-token plain-JSON prompt (PromptMode.short) cut alert latency from ~3.50s down to 1.18s (3.0× faster) and cut false alarms from 100% down to 25%.
 
-### 2. If You Want Consistency and Better Accuracy on a Short Prompt → Fine-Tune It
-Where Stock Gemma starts to struggle with a ultra-short 35-token prompt is consistency on edge cases: when you delete 74% of your instructions, the stock model has to guess your app's rules (like when to stay quiet on harmless movements, or how to format specific fields).
-Fine-tuning bakes those deleted rules directly into the model's weights:
-- It dropped harmless false alarms all the way from 100% (Long Prompt) / 25% (Stock Short Prompt) down to 0% (0/4).
-- It locked in consistent JSON formatting and shaved an extra 5%–19% off latency (0.72s warm-up TTFT, 0.25s steady-state TTFT, 1.13s alert turnaround).
+### 2. Fine-Tuning Does NOT Automatically Make a Model Faster or More Accurate
+Our experiment busted two common myths about fine-tuning small on-device models:
+- Myth 1 ("Fine-tuning makes the model run faster on the hardware"): A LoRA merge does not shrink the model architecture or reduce prefill math. If a fine-tuned model finishes earlier, check whether it is simply outputting fewer tokens (like our model writing "Event update" or {"action":"none"} instead of a real sentence).
+- Myth 2 ("Fine-tuning on synthetic data automatically improves accuracy"): Small 2B models are very sensitive to training data distribution. Because 50% of our initial watch training targets were the identical string {"action":"none"} (and prompt tokens were unmasked), our fine-tuned model collapsed to predicting {"action":"none"} 100% of the time—scoring 4/12 (33%) overall versus Stock Gemma's 6/12 (50%), and degrading into 2-word placeholders on multi-turn narration.
 
-In short:
-- Want quick speed? Use PromptMode.short on Stock Gemma 4.
-- Want strict consistency and better accuracy without a long prompt? Fine-tune it—just make sure your training examples match your multi-turn chat format and that you export to int4!
+### 3. When Should You Fine-Tune (And What Must You Do Differently)?
+Only reach for LoRA fine-tuning after you have maxed out prompt engineering and deterministic code routing (like our WatchRouter pre-filter in Dart). And if you do fine-tune:
+1. Mask prompt tokens (labels = -100) and strictly balance your target classes so one short exact string (like {"action":"none"}) cannot dominate training loss.
+2. Include multi-turn conversation rows in train.jsonl if your app reuses an open chat session at runtime.
+3. Always benchmark positive recall alongside false alarms—and inspect the actual text outputs, not just valid-JSON percentages and latency timers!

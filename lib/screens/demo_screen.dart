@@ -416,7 +416,21 @@ class _DemoScreenState extends State<DemoScreen> {
         historyJson: historyJson,
         mode: _promptMode,
       );
-      if (outcome.toolName == 'none' &&
+      if (outcome.toolName == 'none' && taken.isNotEmpty) {
+        final fallbackSms = await _gemma.runTheftCheck(
+          taken: taken,
+          historyJson: historyJson,
+        );
+        if (fallbackSms != null) {
+          outcome = WatchAlertOutcome(
+            toolName: 'send_sms',
+            smsMessage: fallbackSms,
+            ttft: outcome.ttft,
+            total: outcome.total,
+            fallbackFired: true,
+          );
+        }
+      } else if (outcome.toolName == 'none' &&
           leftBehind.isNotEmpty &&
           taken.isEmpty) {
         final fallbackMail = await _gemma.runForgotCheck(
