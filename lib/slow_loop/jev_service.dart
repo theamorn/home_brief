@@ -88,19 +88,22 @@ class JevService {
         'watch alert action should be triggered at the end of the log?',
     'criteria': {
       'send_sms':
-          'A watched item (listed in watched_items) was removed and did NOT '
-          'reappear later in the log (taken/stolen from the room). Do not '
-          'choose if only an unwatched item was removed or if the watched '
-          'item reappeared before the log ended.',
+          "An explicit '<item> removed' event occurred for a watched item "
+          '(in watched_items) and that item did NOT have a later '
+          "'<item> appeared' event. ('person holding <item>' without "
+          "'<item> removed' is NOT removal.)",
       'send_email':
-          'The person left the room ("person left") while a watched item '
-          '(listed in watched_items) that appeared earlier was never removed '
-          '(left behind on the table). Do not choose if no watched item '
-          'appeared.',
+          "The log ends with 'person left' while a watched item (in "
+          "watched_items) that had '<item> appeared' never had an explicit "
+          "'<item> removed' event (meaning the item is still on the table "
+          "when the person left, even if 'person holding <item>' occurred "
+          'earlier).',
       'none':
-          'Normal/benign activity: only unwatched items were removed or left '
-          'behind, or a watched item was moved/held/briefly occluded and '
-          'reappeared while the person stayed in the room.',
+          'Normal/benign activity: no watched item was removed (only unwatched '
+          "items were removed, or a watched item had '<item> removed' followed "
+          "by '<item> appeared'), AND the person did not leave a watched item "
+          'behind (either the person is still in the room, or no watched item '
+          "remained unremoved when 'person left').",
     },
   };
 
@@ -116,9 +119,7 @@ class JevService {
     this.model = defaultModel,
     this.requestTimeout = const Duration(seconds: 15),
     HttpClient? httpClient,
-  })  : apiKey = (apiKey != null && apiKey.trim().isNotEmpty)
-            ? apiKey.trim()
-            : defaultApiKey,
+  })  : apiKey = apiKey != null ? apiKey.trim() : defaultApiKey,
         endpoint = endpoint ?? Uri.parse(defaultEndpoint),
         _httpClient = httpClient ?? HttpClient() {
     _httpClient.idleTimeout = const Duration(seconds: 30);
@@ -214,8 +215,7 @@ class JevService {
     AlertEvalFixture fixture, {
     String? apiKey,
   }) async {
-    final effectiveKey =
-        (apiKey != null && apiKey.trim().isNotEmpty) ? apiKey.trim() : this.apiKey;
+    final effectiveKey = apiKey != null ? apiKey.trim() : this.apiKey;
     if (effectiveKey.isEmpty) {
       throw const JevApiException(
         'Missing TYPESAFE_API_KEY. Pass --dart-define=TYPESAFE_API_KEY=... '
