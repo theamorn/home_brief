@@ -18,11 +18,55 @@ Handles three Gemma 4 multimodal specifics automatically:
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import inspect
 from pathlib import Path
+import shutil
 from typing import Any
 
 from verify_bundle import verify_merged_weights_not_packed4bit
+
+TOKENIZER_ASSET_PATTERNS: tuple[str, ...] = (
+    "*token*",
+    "*.model",
+    "*.jinja",
+    "*processor*",
+    "generation_config.json",
+)
+
+FORBIDDEN_OVERWRITE_SUFFIXES: tuple[str, ...] = (
+    ".safetensors",
+    ".bin",
+    ".pt",
+    ".pth",
+    ".index.json",
+)
+
+
+def copy_missing_tokenizer_assets(src_snap: Path, output_merged_dir: Path) -> list[str]:
+    """Copy tokenizer/template metadata from HF cache without touching model weights.
+
+    `snapshot_download(base_model, allow_patterns=...)` returns the shared snapshot
+    directory, which already contains the base `model.safetensors` downloaded by
+    `from_pretrained()`. Iterating blindly over `src_snap.iterdir()` would overwrite
+    our freshly merged LoRA `model.safetensors` with untrained base weights!
+    """
+    copied: list[str] = []
+    for item in sorted(src_snap.iterdir()):
+        if not item.is_file():
+            continue
+        name = item.name
+        if name == "config.json" or any(
+            name.endswith(sfx) for sfx in FORBIDDEN_OVERWRITE_SUFFIXES
+        ):
+            continue
+        if not any(fnmatch.fnmatch(name, pat) for pat in TOKENIZER_ASSET_PATTERNS):
+            continue
+        dst = output_merged_dir / name
+        if not dst.exists():
+            shutil.copy2(item, dst)
+            copied.append(name)
+    return copied
 
 TARGET_PROJECTION_NAMES: frozenset[str] = frozenset(
     {
@@ -83,6 +127,8 @@ def train_and_merge(
     lora_r: int = 16,
     lora_alpha: int = 32,
     learning_rate: float = 2e-4,
+    batch_size: int = 2,
+    grad_accum: int = 8,
 ) -> None:
     from datasets import load_dataset  # type: ignore
     from peft import LoraConfig, get_peft_model  # type: ignore
@@ -245,9 +291,9 @@ def train_and_merge(
     sft_kwargs: dict[str, Any] = {
         "output_dir": str(output_merged_dir.parent / "lora_checkpoints"),
         "num_train_epochs": epochs,
-        "per_device_train_batch_size": 2,
-        "per_device_eval_batch_size": 2,
-        "gradient_accumulation_steps": 8,
+        "per_device_train_batch_size": batch_size,
+        "per_device_eval_batch_size": batch_size,
+        "gradient_accumulation_steps": grad_accum,
         "learning_rate": learning_rate,
         "lr_scheduler_type": "cosine",
         "warmup_steps": 5,
@@ -278,35 +324,49 @@ def train_and_merge(
     )
     trainer.train()
 
+    # Snapshot a single reference projection tensor before merging so we can
+    # prove on disk that save_pretrained() wrote merged LoRA weights.
+    ref_weight_key = "model.language_model.layers.0.self_attn.q_proj.weight"
+    ref_base_tensor = None
+    for k, v in trainer.model.state_dict().items():
+        if k.endswith("language_model.layers.0.self_attn.q_proj.base_layer.weight"):
+            ref_base_tensor = v.detach().float().cpu().clone()
+            break
+
     # Merge LoRA weights back into fp16/bf16 base weights for litert-torch export
     output_merged_dir.mkdir(parents=True, exist_ok=True)
-    merged = model.merge_and_unload()
+    merged = trainer.model.merge_and_unload()
     merged.save_pretrained(output_merged_dir, safe_serialization=True)
     tokenizer.save_pretrained(output_merged_dir)
 
     # Ensure raw tokenizer.json / tokenizer.model / chat_template.jinja from base_model
-    # are present in output_merged_dir (transformers 5.x fast-tokenizer save quirk).
+    # are present in output_merged_dir (transformers 5.x fast-tokenizer save quirk),
+    # WITHOUT ever overwriting merged model.safetensors or config.json!
     try:
-        import shutil
         from huggingface_hub import snapshot_download  # type: ignore
 
         src_snap = Path(
             snapshot_download(
                 base_model,
-                allow_patterns=[
-                    "*token*",
-                    "*.model",
-                    "*.jinja",
-                    "*processor*",
-                    "generation_config.json",
-                ],
+                allow_patterns=list(TOKENIZER_ASSET_PATTERNS),
             )
         )
-        for item in src_snap.iterdir():
-            if item.is_file():
-                shutil.copy2(item, output_merged_dir / item.name)
+        copied = copy_missing_tokenizer_assets(src_snap, output_merged_dir)
+        print(f"[train_lora] Copied missing tokenizer assets: {copied}")
     except Exception as exc:
         print(f"[train_lora] Warning copying base tokenizer files: {exc}")
+
+    if ref_base_tensor is not None and (output_merged_dir / "model.safetensors").exists():
+        from safetensors import safe_open  # type: ignore
+
+        with safe_open(str(output_merged_dir / "model.safetensors"), framework="pt", device="cpu") as sf:
+            if ref_weight_key in sf.keys():
+                saved_diff = (sf.get_tensor(ref_weight_key).float() - ref_base_tensor).abs().max().item()
+                print(f"[train_lora] Verified on-disk LoRA weight delta ({ref_weight_key}): max_diff={saved_diff:.6f}")
+                if saved_diff <= 1e-5:
+                    raise RuntimeError(
+                        f"Merged {ref_weight_key} has zero delta ({saved_diff}); LoRA weights were not saved!"
+                    )
 
     verify_merged_weights_not_packed4bit(output_merged_dir)
     print(f"Merged fp16/bf16 checkpoint saved and verified at: {output_merged_dir}")
@@ -331,6 +391,8 @@ def main() -> None:
         default=Path("/tmp/gemma4_e2b_merged"),
     )
     parser.add_argument("--epochs", type=int, default=3)
+    parser.add_argument("--batch-size", type=int, default=2)
+    parser.add_argument("--grad-accum", type=int, default=8)
     args = parser.parse_args()
 
     train_and_merge(
@@ -339,6 +401,8 @@ def main() -> None:
         eval_jsonl=args.eval_jsonl,
         output_merged_dir=args.output_merged_dir,
         epochs=args.epochs,
+        batch_size=args.batch_size,
+        grad_accum=args.grad_accum,
     )
 
 

@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:home_brief/demo_config.dart';
+import 'package:home_brief/slow_loop/demo_script.dart';
 import 'package:home_brief/slow_loop/gemma_service.dart';
 
 void main() {
@@ -10,6 +12,48 @@ void main() {
     ) as Map<String, dynamic>;
     expect(GemmaService.shortNarratorSystemPrompt, contract['short_narrator_system']);
     expect(GemmaService.shortWatchSystemPrompt, contract['short_watch_system']);
+    expect(
+      GemmaService.shortWatchChoiceSystemPrompt,
+      contract['short_watch_choice_system'],
+    );
+  });
+
+  test('DemoConfig defines separate model path for single-task Model D', () {
+    expect(
+      DemoConfig.singleTaskGemmaModelPath,
+      '/data/local/tmp/gemma-4-e2b-single.litertlm',
+    );
+    expect(
+      DemoConfig.singleTaskGemmaModelPath,
+      isNot(equals(DemoConfig.stockGemmaModelPath)),
+    );
+    expect(
+      DemoConfig.singleTaskGemmaModelPath,
+      isNot(equals(DemoConfig.tunedGemmaModelPath)),
+    );
+  });
+
+  test('PromptMode.shortChoice uses compact choice-only framing in runAlertEval', () async {
+    final service = GemmaService();
+    final fixture = alertEvalFixtures.first;
+    final choiceRes = await service.runAlertEval(
+      fixture,
+      promptMode: PromptMode.shortChoice,
+      forceToolChoice: false,
+    );
+    final shortRes = await service.runAlertEval(
+      fixture,
+      promptMode: PromptMode.short,
+      forceToolChoice: false,
+    );
+    final criteriaRes = await service.runAlertEval(
+      fixture,
+      promptMode: PromptMode.criteria,
+      forceToolChoice: false,
+    );
+    expect(choiceRes.framingTokens, greaterThan(25));
+    expect(choiceRes.framingTokens, lessThan(shortRes.framingTokens));
+    expect(choiceRes.framingTokens, lessThan(criteriaRes.framingTokens));
   });
 
   test('estimateTokenSplit separates framing tokens from JSON payload tokens', () {

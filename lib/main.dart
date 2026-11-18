@@ -2,7 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_gemma/flutter_gemma.dart';
 import 'package:flutter_gemma_litertlm/flutter_gemma_litertlm.dart';
 
+import 'demo_config.dart';
 import 'screens/demo_screen.dart';
+import 'screens/harness_screen.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -24,7 +26,9 @@ class HomeBriefApp extends StatelessWidget {
         brightness: Brightness.dark,
         colorSchemeSeed: Colors.teal,
       ),
-      home: const DemoScreen(),
+      home: DemoConfig.autoHarnessBench.isNotEmpty
+          ? const HarnessScreen(autoRunMode: DemoConfig.autoHarnessBench)
+          : const DemoScreen(),
     );
   }
 }

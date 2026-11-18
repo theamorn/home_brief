@@ -6,11 +6,12 @@ import 'package:flutter_gemma/flutter_gemma.dart';
 
 import 'demo_script.dart';
 
-/// Controls whether Gemma receives the verbose stock instructions (~1,000
-/// tokens including full tool schemas), the compact ~40-token prompt contract
-/// that the LoRA-tuned model was trained on, or the criteria-matched rulebook
-/// (`PromptMode.criteria`, ~240 estimated tokens) identical to `JevService`.
-enum PromptMode { full, short, criteria }
+/// Controls whether Gemma receives the verbose stock instructions (~183
+/// tokens including full tool schemas), the compact ~70-token multi-task prompt
+/// (`PromptMode.short`), the ~46-token single-task choice-only prompt
+/// (`PromptMode.shortChoice`), or the criteria-matched rulebook
+/// (`PromptMode.criteria`, ~257 estimated tokens) identical to `JevService`.
+enum PromptMode { full, short, shortChoice, criteria }
 
 /// Approximate token split separating static instruction/tool framing from the
 /// dynamic JSON event payload (`~4 chars/token` heuristic for SentencePiece).
@@ -225,6 +226,11 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
   static const shortWatchSystemPrompt =
       'Home watch agent. Reply JSON only: {"tool_call":{"name":"send_sms","arguments":{"message":"..."}}} if watched item removed, {"tool_call":{"name":"send_email","arguments":{"subject":"...","body":"..."}}} if watched item left behind when person left, or {"action":"none"} if benign.';
 
+  /// Compact choice-only watch classifier prompt matched byte-for-byte with
+  /// `assets/prompts/prompt_contract.json` (`short_watch_choice_system`).
+  static const shortWatchChoiceSystemPrompt =
+      'Home watch classifier. Reply JSON only: {"action":"send_sms"} if watched item removed, {"action":"send_email"} if watched item left behind when person left, or {"action":"none"} if benign.';
+
   /// Criteria-matched watch system prompt using the exact same decision
   /// rulebook as `JevService.questionDefinition` (~240 estimated tokens) and
   /// choice-only JSON output (`send_sms` | `send_email` | `none`) so on-device
@@ -436,18 +442,32 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
     }
     final activeMode = mode ?? promptMode;
     final items = watchlist.join(', ');
-    final sys = activeMode == PromptMode.short
-        ? shortWatchSystemPrompt
-        : 'You are a home security & assistant agent. Call send_sms if a '
+    final sys = switch (activeMode) {
+      PromptMode.short => shortWatchSystemPrompt,
+      PromptMode.shortChoice => shortWatchChoiceSystemPrompt,
+      PromptMode.criteria => criteriaWatchSystemPrompt,
+      PromptMode.full =>
+        'You are a home security & assistant agent. Call send_sms if a '
             'watched item was taken, call send_email if the person left a '
             'watched item behind on the table, or reply {"action":"none"} '
-            'if the activity is normal.';
-    final userMsg = activeMode == PromptMode.short
-        ? 'Watched: $items. Events: $historyJson'
-        : 'Watched item(s): $items. Camera event log: $historyJson. '
+            'if the activity is normal.',
+    };
+    final userMsg = switch (activeMode) {
+      PromptMode.short || PromptMode.shortChoice =>
+        'Watched: $items. Events: $historyJson',
+      PromptMode.criteria =>
+        'watched_items: ${jsonEncode(watchlist)}\n'
+            'camera_event_log: $historyJson',
+      PromptMode.full =>
+        'Watched item(s): $items. Camera event log: $historyJson. '
             'Decide whether to call send_sms (item taken), send_email '
-            '(item left behind when person left), or take no action.';
-    final useJsonContract = activeMode == PromptMode.short;
+            '(item left behind when person left), or take no action.',
+    };
+    final useJsonContract = activeMode == PromptMode.short ||
+        activeMode == PromptMode.shortChoice ||
+        activeMode == PromptMode.criteria;
+    final isChoiceOnly = activeMode == PromptMode.shortChoice ||
+        activeMode == PromptMode.criteria;
     final tools = useJsonContract
         ? const <Tool>[]
         : const [_smsTool, _emailTool];
@@ -469,10 +489,15 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
       final total = sw.elapsed;
       if (call.toolName == 'send_sms') {
         final msg = call.args?['message']?.toString().trim();
-        if (msg != null && msg.isNotEmpty) {
+        final resolvedMsg = (msg != null && msg.isNotEmpty)
+            ? msg
+            : (isChoiceOnly
+                ? 'Heads up: your watched item ($items) was just removed.'
+                : null);
+        if (resolvedMsg != null) {
           return WatchAlertOutcome(
             toolName: 'send_sms',
-            smsMessage: msg,
+            smsMessage: resolvedMsg,
             ttft: call.ttft,
             total: total,
           );
@@ -480,14 +505,19 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
       } else if (call.toolName == 'send_email') {
         final subject = call.args?['subject']?.toString().trim();
         final body = call.args?['body']?.toString().trim();
-        if (body != null && body.isNotEmpty) {
+        final resolvedBody = (body != null && body.isNotEmpty)
+            ? body
+            : (isChoiceOnly
+                ? 'You left the room while your watched item ($items) remained on the table.'
+                : null);
+        if (resolvedBody != null) {
           return WatchAlertOutcome(
             toolName: 'send_email',
             email: (
               subject: (subject == null || subject.isEmpty)
                   ? 'You forgot your $items'
                   : subject,
-              body: body,
+              body: resolvedBody,
             ),
             ttft: call.ttft,
             total: total,
@@ -521,6 +551,7 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
     final items = fixture.watchedItems.join(', ');
     final sys = switch (promptMode) {
       PromptMode.short => shortWatchSystemPrompt,
+      PromptMode.shortChoice => shortWatchChoiceSystemPrompt,
       PromptMode.criteria => criteriaWatchSystemPrompt,
       PromptMode.full =>
         'You are a home security & assistant agent. Call send_sms if a '
@@ -529,7 +560,8 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
             'if the activity is normal.',
     };
     final userPayload = switch (promptMode) {
-      PromptMode.short => 'Watched: $items. Events: ${fixture.eventsJson}',
+      PromptMode.short || PromptMode.shortChoice =>
+        'Watched: $items. Events: ${fixture.eventsJson}',
       PromptMode.criteria =>
         'watched_items: ${jsonEncode(fixture.watchedItems)}\n'
             'camera_event_log: ${fixture.eventsJson}',
@@ -538,9 +570,10 @@ Example reply: {"brief":"Someone is reading at the table.","notable":false,"note
             'Decide whether to call send_sms (item taken), send_email '
             '(item left behind when person left), or take no action.',
     };
-    final useJsonContract =
-        (promptMode == PromptMode.short || promptMode == PromptMode.criteria) &&
-            !forceToolChoice;
+    final useJsonContract = (promptMode == PromptMode.short ||
+            promptMode == PromptMode.shortChoice ||
+            promptMode == PromptMode.criteria) &&
+        !forceToolChoice;
     final framingText = useJsonContract
         ? sys
         : '$sys ${jsonEncode([_smsTool.parameters, _emailTool.parameters])}';

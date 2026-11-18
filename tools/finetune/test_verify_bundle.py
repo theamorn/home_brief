@@ -93,6 +93,56 @@ class TestVerifyBundle(unittest.TestCase):
             ],
         )
 
+    def test_export_litertlm_script_supports_single_mode_for_model_d(self):
+        script = (Path(__file__).resolve().parent / "export_litertlm.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('[ "$MODE" = "single" ]', script)
+        self.assertIn("gemma-4-e2b-single.litertlm", script)
+
+    def test_single_task_colab_notebook_is_valid_and_embeds_latest_scripts(self):
+        nb_path = (
+            Path(__file__).resolve().parent
+            / "Home_Brief_Gemma4_E2B_SingleTask_Colab.ipynb"
+        )
+        self.assertTrue(nb_path.exists(), f"Missing notebook: {nb_path}")
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        self.assertEqual(nb.get("nbformat"), 4)
+        joined = "\n".join("".join(c.get("source", [])) for c in nb.get("cells", []))
+        self.assertIn("--task-mode watch_choice", joined)
+        self.assertIn("train_watch_choice.jsonl", joined)
+        self.assertIn("export_litertlm.sh single", joined)
+        self.assertIn("gemma-4-e2b-single.litertlm", joined)
+        self.assertIn("heldout_theft_bottle_after_phone_returned", joined)
+
+    def test_copy_missing_tokenizer_assets_never_overwrites_merged_weights(self):
+        import tempfile
+        from train_lora import copy_missing_tokenizer_assets
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            snap = root / "hf_snap"
+            out = root / "merged_out"
+            snap.mkdir()
+            out.mkdir()
+
+            # Simulate cached HF snapshot that already contains base model.safetensors
+            (snap / "model.safetensors").write_bytes(b"BASE_WEIGHTS")
+            (snap / "config.json").write_text('{"base":true}', encoding="utf-8")
+            (snap / "tokenizer.model").write_bytes(b"SP_MODEL")
+            (snap / "chat_template.jinja").write_text("JINJA", encoding="utf-8")
+
+            # Simulate merged LoRA checkpoint already written by save_pretrained()
+            (out / "model.safetensors").write_bytes(b"TUNED_WEIGHTS")
+            (out / "config.json").write_text('{"tuned":true}', encoding="utf-8")
+
+            copy_missing_tokenizer_assets(snap, out)
+
+            self.assertEqual((out / "model.safetensors").read_bytes(), b"TUNED_WEIGHTS")
+            self.assertEqual((out / "config.json").read_text(encoding="utf-8"), '{"tuned":true}')
+            self.assertEqual((out / "tokenizer.model").read_bytes(), b"SP_MODEL")
+            self.assertEqual((out / "chat_template.jinja").read_text(encoding="utf-8"), "JINJA")
+
 
 if __name__ == "__main__":
     unittest.main()

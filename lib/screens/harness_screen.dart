@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -32,7 +33,8 @@ class _ModelRunSnapshot {
 /// `jev-latest` (`System One`) API on the same 12 alert fixtures, and outputs
 /// markdown comparison tables.
 class HarnessScreen extends StatefulWidget {
-  const HarnessScreen({super.key});
+  final String autoRunMode;
+  const HarnessScreen({super.key, this.autoRunMode = ''});
 
   @override
   State<HarnessScreen> createState() => _HarnessScreenState();
@@ -60,12 +62,16 @@ class _HarnessScreenState extends State<HarnessScreen> {
   String _status = 'Load a Gemma model or run the TypeSafe Jev API benchmark.';
   final List<TurnResult> _results = [];
   final List<AlertEvalResult> _alertResults = [];
+  final List<AlertEvalResult> _heldOutAlertResults = [];
   final List<AlertEvalResult> _jevAlertResults = [];
   final List<String> _memoryLog = [];
   final Map<String, _ModelRunSnapshot> _snapshots = {};
 
   String get _currentModelLabel {
     final p = _pathController.text.trim();
+    if (p == DemoConfig.singleTaskGemmaModelPath || p.contains('single')) {
+      return 'Single-Task Tuned (Model D)';
+    }
     if (p == DemoConfig.tunedGemmaModelPath || p.contains('tuned')) {
       return 'Fine-Tuned Gemma (Model C)';
     }
@@ -109,7 +115,9 @@ class _HarnessScreenState extends State<HarnessScreen> {
       setState(() {
         if (savedPath != null) {
           _pathController.text = savedPath;
-          if (savedPath.contains('tuned')) {
+          if (savedPath.contains('single')) {
+            _promptMode = PromptMode.shortChoice;
+          } else if (savedPath.contains('tuned')) {
             _promptMode = PromptMode.short;
           }
         }
@@ -119,7 +127,31 @@ class _HarnessScreenState extends State<HarnessScreen> {
           _jevKeyController.text = savedJevKey;
         }
       });
+      if (widget.autoRunMode == 'model_d') {
+        Future<void>.delayed(
+          const Duration(milliseconds: 500),
+          _runAutomatedModelDBenchmark,
+        );
+      }
     });
+  }
+
+  Future<void> _runAutomatedModelDBenchmark() async {
+    debugPrint('[auto-bench] STARTING model_d automated benchmark');
+    setState(() {
+      _useGpu = true;
+      _pathController.text = DemoConfig.singleTaskGemmaModelPath;
+      _promptMode = PromptMode.shortChoice;
+    });
+    await _loadModel();
+    debugPrint('[auto-bench] status_after_load_D=$_status');
+    if (_service.isLoaded) {
+      await _runAlertSuite();
+      setState(() => _promptMode = PromptMode.short);
+      await _runScene();
+      setState(() => _promptMode = PromptMode.shortChoice);
+    }
+    debugPrint('[auto-bench] ALL_DONE');
   }
 
   @override
@@ -271,6 +303,7 @@ class _HarnessScreenState extends State<HarnessScreen> {
     setState(() {
       _busy = true;
       _alertResults.clear();
+      _heldOutAlertResults.clear();
     });
     try {
       _logDeterministicWatchRouterTiming();
@@ -302,9 +335,13 @@ class _HarnessScreenState extends State<HarnessScreen> {
         'p50Total=${lat.p50Total.inMilliseconds}ms '
         'p90Total=${lat.p90Total.inMilliseconds}ms',
       );
-      if (_promptMode == PromptMode.criteria) {
+      if (_promptMode == PromptMode.criteria ||
+          _promptMode == PromptMode.shortChoice) {
         final heldOutRes = <AlertEvalResult>[];
-        for (final hf in heldOutAlertEvalFixtures) {
+        for (var i = 0; i < heldOutAlertEvalFixtures.length; i++) {
+          final hf = heldOutAlertEvalFixtures[i];
+          setState(() => _status =
+              'Held-out eval (${i + 1}/${heldOutAlertEvalFixtures.length}): ${hf.id}…');
           final r = await _service.runAlertEval(
             hf,
             promptMode: _promptMode,
@@ -320,11 +357,15 @@ class _HarnessScreenState extends State<HarnessScreen> {
           'p50Ttft=${hLat.p50Ttft.inMilliseconds}ms '
           'p50Total=${hLat.p50Total.inMilliseconds}ms',
         );
+        setState(() => _heldOutAlertResults.addAll(heldOutRes));
       }
       setState(() {
         _saveSnapshot();
+        final heldOutNote = _heldOutAlertResults.isEmpty
+            ? ''
+            : ' · Held-out ${_heldOutAlertResults.where((r) => r.matchesExpected).length}/${_heldOutAlertResults.length}';
         _status =
-            'Alert eval complete ($_currentModelLabel · ${_promptMode.name}): $matches/${_alertResults.length} acc.';
+            'Alert eval complete ($_currentModelLabel · ${_promptMode.name}): $matches/${_alertResults.length} acc$heldOutNote.';
       });
     } catch (e) {
       setState(() => _status = 'Alert eval failed: $e');
@@ -476,12 +517,21 @@ class _HarnessScreenState extends State<HarnessScreen> {
         label: 'Normal Gemma (Model A)',
         path: DemoConfig.stockGemmaModelPath,
         mode: PromptMode.full,
+        runNarrator: true,
       ),
       (
         label: 'Fine-Tuned Gemma (Model C)',
         path: DemoConfig.tunedGemmaModelPath,
         mode: PromptMode.short,
+        runNarrator: true,
       ),
+      if (File(DemoConfig.singleTaskGemmaModelPath).existsSync())
+        (
+          label: 'Single-Task Tuned (Model D)',
+          path: DemoConfig.singleTaskGemmaModelPath,
+          mode: PromptMode.shortChoice,
+          runNarrator: false,
+        ),
     ];
     for (final cfg in configs) {
       setState(() {
@@ -490,7 +540,11 @@ class _HarnessScreenState extends State<HarnessScreen> {
       });
       await _loadModel();
       if (!_service.isLoaded) return;
-      await _runScene();
+      if (cfg.runNarrator) {
+        await _runScene();
+      } else {
+        setState(() => _results.clear());
+      }
       await _runAlertSuite();
     }
     final key = _jevKeyController.text.trim().isNotEmpty
@@ -610,6 +664,32 @@ class _HarnessScreenState extends State<HarnessScreen> {
       b.writeln();
     }
 
+    if (_heldOutAlertResults.isNotEmpty) {
+      final hSum = computeAlertLatencySummary(_heldOutAlertResults);
+      final hMatches =
+          _heldOutAlertResults.where((r) => r.matchesExpected).length;
+      final hBenign =
+          _heldOutAlertResults.where((r) => r.category == 'benign').toList();
+      final hFalseFires = hBenign.where((r) => r.actualTool != 'none').length;
+      b.writeln('#### On-Device Gemma Held-Out Suite (6 Unseen Fixtures)');
+      b.writeln(
+        'Accuracy: $hMatches/${_heldOutAlertResults.length} · '
+        'Benign false-fires: $hFalseFires/${hBenign.length} · '
+        'p50 ${_fmtAlertLatency(hSum.p50Total)} · '
+        'p90 ${_fmtAlertLatency(hSum.p90Total)}\n',
+      );
+      b.writeln(
+        '| id | category | expected | actual | TTFT | total | match |\n'
+        '|---|---|---|---|---|---|---|',
+      );
+      for (final r in _heldOutAlertResults) {
+        b.writeln('| ${r.fixtureId} | ${r.category} | ${r.expectedTool} '
+            '| ${r.actualTool} | ${_fmt(r.ttft)} | ${_fmt(r.total)} '
+            '| ${r.matchesExpected ? 'yes' : 'NO'} |');
+      }
+      b.writeln();
+    }
+
     if (_jevAlertResults.isNotEmpty) {
       final jSum = computeAlertLatencySummary(_jevAlertResults);
       final matches = _jevAlertResults.where((r) => r.matchesExpected).length;
@@ -658,6 +738,7 @@ class _HarnessScreenState extends State<HarnessScreen> {
     final currentPath = _pathController.text.trim();
     final isStock = currentPath == DemoConfig.stockGemmaModelPath;
     final isTuned = currentPath == DemoConfig.tunedGemmaModelPath;
+    final isSingleTask = currentPath == DemoConfig.singleTaskGemmaModelPath;
 
     return Scaffold(
       appBar: AppBar(
@@ -699,6 +780,17 @@ class _HarnessScreenState extends State<HarnessScreen> {
                     : (_) => setState(() {
                           _pathController.text = DemoConfig.tunedGemmaModelPath;
                           _promptMode = PromptMode.short;
+                        }),
+              ),
+              ChoiceChip(
+                label: const Text('Single-Task Tuned (Model D)'),
+                selected: isSingleTask,
+                onSelected: _busy
+                    ? null
+                    : (_) => setState(() {
+                          _pathController.text =
+                              DemoConfig.singleTaskGemmaModelPath;
+                          _promptMode = PromptMode.shortChoice;
                         }),
               ),
             ],
@@ -746,6 +838,14 @@ class _HarnessScreenState extends State<HarnessScreen> {
                   onSelected: _busy
                       ? null
                       : (_) => setState(() => _promptMode = PromptMode.short),
+                ),
+                ChoiceChip(
+                  label: const Text('Short Choice (~46 tok)'),
+                  selected: _promptMode == PromptMode.shortChoice,
+                  onSelected: _busy
+                      ? null
+                      : (_) =>
+                          setState(() => _promptMode = PromptMode.shortChoice),
                 ),
                 ChoiceChip(
                   label: const Text('Criteria (~240 tok, Jev-matched)'),

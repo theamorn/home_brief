@@ -1,7 +1,8 @@
 #!/bin/sh
 # Exports either:
-#   Model B (untrained control): ./tools/finetune/export_litertlm.sh control
-#   Model C (LoRA-tuned merged): ./tools/finetune/export_litertlm.sh tuned /content/drive/MyDrive/gemma4_e2b_merged
+#   Model B (untrained control):         ./tools/finetune/export_litertlm.sh control
+#   Model C (multi-task LoRA merged):    ./tools/finetune/export_litertlm.sh tuned /content/gemma4_e2b_merged
+#   Model D (single-task watch choice):  ./tools/finetune/export_litertlm.sh single /content/gemma4_e2b_single_merged
 #
 # Uses multi-stage isolated subprocesses + Converter V2 (`tf-nightly`) so each
 # submodel export and quantization runs within 52 GiB Colab L4 RAM without OOM,
@@ -13,7 +14,7 @@ set -eu
 MODE="${1:-control}"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 OUT_ROOT="${OUT_ROOT:-/tmp/litertlm_out}"
-WORK_DIR="${WORK_DIR:-/tmp/litertlm_saved}"
+WORK_DIR="${WORK_DIR:-/tmp/litertlm_saved_$MODE}"
 QUANT_RECIPE="${QUANT_RECIPE:-gemma4_mixed48}"
 
 FLAGS="
@@ -39,8 +40,14 @@ elif [ "$MODE" = "tuned" ]; then
   BUNDLE_NAME="gemma-4-E2B-it-tuned.litertlm"
   python3 "$SCRIPT_DIR/verify_bundle.py" --check-merged-dir "$MODEL_SRC"
   echo "[export_litertlm] Exporting Model C (LoRA-tuned merged) from $MODEL_SRC -> $OUT_DIR"
+elif [ "$MODE" = "single" ]; then
+  MODEL_SRC="${2:-/tmp/gemma4_e2b_single_merged}"
+  OUT_DIR="$OUT_ROOT/model_d_single"
+  BUNDLE_NAME="gemma-4-e2b-single.litertlm"
+  python3 "$SCRIPT_DIR/verify_bundle.py" --check-merged-dir "$MODEL_SRC"
+  echo "[export_litertlm] Exporting Model D (Single-Task Watch Choice) from $MODEL_SRC -> $OUT_DIR"
 else
-  echo "Usage: $0 [control|tuned] [merged_checkpoint_dir]" >&2
+  echo "Usage: $0 [control|tuned|single] [merged_checkpoint_dir]" >&2
   exit 1
 fi
 
@@ -51,6 +58,7 @@ pip install -q --no-deps \
   litert-torch-nightly \
   litert-converter \
   litert-lm-builder \
+  litert-quantizer-nightly \
   ai-edge-quantizer-nightly \
   ai-edge-litert-nightly \
   xdsl==0.28.0 \
@@ -83,7 +91,7 @@ PYEOF
 echo "[export_litertlm] [1/5] Exporting embedder + per_layer_embedder (Converter V2)..."
 python3 -u - "$MODEL_SRC" "$WORK_DIR" "$QUANT_RECIPE" << 'PYEOF'
 import os, sys
-from ai_edge_quantizer import quantizer as quantizer_lib, recipe as recipe_lib
+from litert_quantizer import quantizer as quantizer_lib, recipe as recipe_lib
 from litert_torch.generative.export_hf.core import export_lib, exportable_module
 
 model_src, work_dir, quant_recipe = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -125,7 +133,7 @@ if [ -f "$WORK_DIR/per_layer_embedder.tflite" ] && [ ! -f "$WORK_DIR/per_layer_e
   echo "[export_litertlm] [2/5] Quantizing per_layer_embedder ($QUANT_RECIPE) in isolated process..."
   python3 -u - "$WORK_DIR" "$QUANT_RECIPE" << 'PYEOF'
 import os, sys
-from ai_edge_quantizer import quantizer as quantizer_lib, recipe as recipe_lib
+from litert_quantizer import quantizer as quantizer_lib, recipe as recipe_lib
 from litert_torch.generative.export_hf.core import export_lib
 
 work_dir, quant_recipe = sys.argv[1], sys.argv[2]
@@ -174,7 +182,7 @@ PYEOF
   echo "[export_litertlm] [4/5] Quantizing prefill_decode ($QUANT_RECIPE) in isolated process..."
   python3 -u - "$WORK_DIR" "$QUANT_RECIPE" << 'PYEOF'
 import os, sys
-from ai_edge_quantizer import quantizer as quantizer_lib, recipe as recipe_lib
+from litert_quantizer import quantizer as quantizer_lib, recipe as recipe_lib
 from litert_torch.generative.export_hf.core import export_lib
 
 work_dir, quant_recipe = sys.argv[1], sys.argv[2]
@@ -194,9 +202,16 @@ fi
 echo "[export_litertlm] [5/5] Exporting vision encoder/adapter/eoi + SP_Tokenizer and packaging .litertlm..."
 python3 -u - "$MODEL_SRC" "$WORK_DIR" "$OUT_DIR/$BUNDLE_NAME" << 'PYEOF'
 import gc, io, os, shutil, sys, torch, transformers, urllib.request
-from litert_lm_builder import litertlm_core, litertlm_peek
+from litert_lm_builder import litertlm_builder as raw_lm_builder, litertlm_core, litertlm_peek
 from litert_torch.generative.export_hf.core import export_lib, exportable_module, litert_lm_builder
 from litert_torch.generative.export_hf.model_ext import exportables as model_ext_exportables
+
+# Keep TFLite weights inline (LiteRT-LM v1.7 format) for Android flutter_gemma_litertlm compatibility.
+litertlm_core.LITERTLM_MINOR_VERSION = 7
+if hasattr(raw_lm_builder, "DEFAULT_WEIGHTS_IN_MODEL_GRAPH"):
+    raw_lm_builder.DEFAULT_WEIGHTS_IN_MODEL_GRAPH = True
+if hasattr(raw_lm_builder, "DEFAULT_DEDUPE_SHARED_WEIGHTS"):
+    raw_lm_builder.DEFAULT_DEDUPE_SHARED_WEIGHTS = False
 
 model_src, work_dir, out_bundle = sys.argv[1], sys.argv[2], sys.argv[3]
 cfg = exportable_module.ExportableModuleConfig(

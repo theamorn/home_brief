@@ -24,9 +24,13 @@ class DemoConfig {
   static const String stockGemmaModelPath =
       '/data/local/tmp/gemma-4-e2b.litertlm';
 
-  /// LoRA fine-tuned Gemma 4 E2B bundle path on device (Model C).
+  /// LoRA fine-tuned Gemma 4 E2B bundle path on device (Model C — Multi-Task).
   static const String tunedGemmaModelPath =
       '/data/local/tmp/gemma-4-e2b-tuned.litertlm';
+
+  /// Single-task choice-only LoRA Gemma 4 E2B bundle path on device (Model D).
+  static const String singleTaskGemmaModelPath =
+      '/data/local/tmp/gemma-4-e2b-single.litertlm';
 
   /// On-device path of the Gemma .litertlm bundle (push it with
   /// `adb push gemma-4-e2b.litertlm /data/local/tmp/`). Editable in-app too.
@@ -39,6 +43,14 @@ class DemoConfig {
   /// the harness to benchmark Jev (`jev-latest`) against on-device Gemma.
   static const String typesafeApiKey = String.fromEnvironment(
     'TYPESAFE_API_KEY',
+    defaultValue: '',
+  );
+
+  /// Optional automated benchmark mode (`--dart-define=AUTO_HARNESS_BENCH=model_d`)
+  /// to boot directly into `HarnessScreen` and execute a repeatable `--release`
+  /// benchmark run without manual UI taps.
+  static const String autoHarnessBench = String.fromEnvironment(
+    'AUTO_HARNESS_BENCH',
     defaultValue: '',
   );
 }

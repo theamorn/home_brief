@@ -173,7 +173,9 @@ class _DemoScreenState extends State<DemoScreen> {
         useGpu: true,
         maxTokens: 2048,
       );
-      final label = path.contains('tuned') ? 'Fine-tuned Gemma' : 'Normal Gemma';
+      final label = path.contains('single')
+          ? 'Single-task Gemma (Model D)'
+          : (path.contains('tuned') ? 'Fine-tuned Gemma' : 'Normal Gemma');
       setState(() {
         _gemmaReady = true;
         _status = _running
@@ -686,6 +688,8 @@ class _DemoScreenState extends State<DemoScreen> {
           final currentPath = _pathController.text.trim();
           final isStock = currentPath == DemoConfig.stockGemmaModelPath;
           final isTuned = currentPath == DemoConfig.tunedGemmaModelPath;
+          final isSingleTask =
+              currentPath == DemoConfig.singleTaskGemmaModelPath;
           return AlertDialog(
             title: const Text('Select & Load Gemma'),
             content: Column(
@@ -718,6 +722,19 @@ class _DemoScreenState extends State<DemoScreen> {
                         setDialogState(() {});
                       },
                     ),
+                    ChoiceChip(
+                      label: const Text('Single-Task Tuned (Model D)'),
+                      selected: isSingleTask,
+                      onSelected: (_) {
+                        setState(() {
+                          _pathController.text =
+                              DemoConfig.singleTaskGemmaModelPath;
+                          _promptMode = PromptMode.shortChoice;
+                          _narratorOn = false;
+                        });
+                        setDialogState(() {});
+                      },
+                    ),
                   ],
                 ),
                 const SizedBox(height: 12),
@@ -731,7 +748,12 @@ class _DemoScreenState extends State<DemoScreen> {
                 ),
                 const SizedBox(height: 8),
                 Text(
-                  'Prompt mode: ${_promptMode == PromptMode.short ? 'Short (~40 tok student contract)' : 'Full (~1000 tok stock)'}. '
+                  'Prompt mode: ${switch (_promptMode) {
+                    PromptMode.shortChoice => 'Short Choice (~46 tok single-task classifier, narrator off)',
+                    PromptMode.short => 'Short (~70 tok multi-task student contract)',
+                    PromptMode.criteria => 'Criteria (~257 tok Jev-matched choice)',
+                    PromptMode.full => 'Full (~183 tok stock)',
+                  }}. '
                   'Loads in the background — the camera keeps running.',
                   style: const TextStyle(fontSize: 12),
                 ),

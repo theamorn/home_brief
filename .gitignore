@@ -46,6 +46,7 @@ app.*.map.json
 
 # Large model binaries — download per README, don't commit
 assets/models/*.tflite
+*.litertlm
 
 # Personal launch script with real phone/email (copy from run_demo.example.sh)
 run_demo.sh

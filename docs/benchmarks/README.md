@@ -8,7 +8,8 @@ Note: Token counts below are character-based estimates (`(chars / 4).ceil()` fro
 | Model | On-Device Path | Quantization Recipe | `prefill_decode` | `per_layer_embedder` | `embedder` | Vision + Tokenizer | Total Bundle |
 |---|---|---|---:|---:|---:|---:|---:|
 | **Normal Gemma (Model A — Stock)** | `/data/local/tmp/gemma-4-e2b.litertlm` | `gemma4_mixed48` (`int4`/`int8`) | `780.37 MB` | `1,225.01 MB` | `99.00 MB` | `168.96 MB` | **`2.40 GiB`** |
-| **Fine-Tuned Gemma (Model C — LoRA)** | `/data/local/tmp/gemma-4-e2b-tuned.litertlm` | `gemma4_mixed48` (`int4`/`int8`) | `1,106.20 MB` | `1,126.00 MB` | `198.00 MB` | `168.95 MB` | **`2.54 GiB`** |
+| **Fine-Tuned Gemma (Model C — Multi-Task LoRA)** | `/data/local/tmp/gemma-4-e2b-tuned.litertlm` | `gemma4_mixed48` (`int4`/`int8`) | `1,106.20 MB` | `1,126.00 MB` | `198.00 MB` | `168.95 MB` | **`2.54 GiB`** |
+| **Single-Task Tuned (Model D — Choice-Only LoRA)** | `/data/local/tmp/gemma-4-e2b-single.litertlm` | `gemma4_mixed48` (`int4`/`int8`, LiteRT-LM `1.7.0`) | `1,184.55 MB` | `1,180.70 MB` | `207.62 MB` | `177.17 MB` | **`2.56 GiB`** |
 
 ---
 
@@ -55,8 +56,11 @@ Note: Token counts below are character-based estimates (`(chars / 4).ceil()` fro
 | **Deterministic Dart Rule ([`WatchRouter`](../../lib/slow_loop/watch_router.dart))** | `evaluateScriptedWatchTurn` (On-Device `Stopwatch`) | Choice only | 0 tok | N/A | **`8 µs` (`0.008ms`)** | **`10–12 µs`** | **12/12 (100%)** | **0/4 (0% false-fire)** | **8/8 (100%)** |
 | **Normal Gemma (Model A, `2.40 GiB` On-Device)** | `PromptMode.full` (Native FST Tools) | Choice + SMS/Email text | ~183 tok (53 sys + 130 schema) | ~1.30s | ~3.50s | ~3.80s | **6/12 (50%)** | **4/4 (100% false-fire)** | **6/8 (75%)** |
 | **Normal Gemma (Model A, `2.40 GiB` On-Device)** | `PromptMode.short` (JSON Contract) | Choice + SMS/Email text | **~70 tok (-62%)** | 0.80s | 1.18s (3.0× faster) | 1.35s | **6/12 (50%)** | **1/4 (25% false-fire)** | 3/8 (38%) |
+| **Normal Gemma (Model A, `2.40 GiB` On-Device)** | `PromptMode.shortChoice` (Short Choice-Only) | Choice only (`{"action":"..."}`) | **~47 tok** | 0.98s (`979ms`) | 1.18s (`1,177ms`) | 1.37s (`1,366ms`) | **6/12 (50%)** | **0/4 (0% false-fire)** | 2/8 (25%) |
 | **Normal Gemma (Model A, `2.40 GiB` On-Device)** | `PromptMode.criteria` (Jev-Matched Rules) | Choice only (`{"action":"..."}`) | ~257 tok | 0.98s (`976ms`) | 1.15s (`1,151ms`) | 1.24s (`1,236ms`) | **6/12 (50%)** | **0/4 (0% false-fire)** | 2/8 (25%) |
-| **Fine-Tuned Gemma (Model C, `2.54 GiB` On-Device)** | `PromptMode.short` (JSON Contract) | Choice + SMS/Email text *(collapsed to `none`)* | **~70 tok (-62%)** | **0.77s** | **1.13s** | 1.24s | **4/12 (33%)** | **0/4 (0% false-fire)** | 0/8 *(collapsed to `{"action":"none"}`)* |
+| **Fine-Tuned Gemma (Model C, `2.54 GiB` On-Device)** | `PromptMode.short` (Multi-Task JSON Contract) | Choice + SMS/Email text *(collapsed to `none`)* | **~70 tok (-62%)** | 0.77s | 1.13s | 1.24s | **4/12 (33%)** | **0/4 (0% false-fire)** | 0/8 *(collapsed to `{"action":"none"}`)* |
+| **Single-Task Tuned (Model D, `bf16` Colab L4 Pre-Export)** | `PromptMode.shortChoice` (2,400 Balanced Choice Rows) | Choice only (`{"action":"..."}`) | **~47 tok** | — | **0.57s (`568ms` mean)** | **0.63s (`628ms` max)** | **12/12 (100%)** | **0/4 (0% false-fire)** | **8/8 (100%)** |
+| **Single-Task Tuned (Model D, `2.56 GiB` `int4` On-Device)** | `PromptMode.shortChoice` (PTQ `gemma4_mixed48`) | Choice only (`{"action":"..."}`) | **~47 tok** | **0.50s (`500ms`)** | **0.75s (`749ms`, min `506ms`)** | **0.77s (`774ms`)** | **7/12 (58%)** | 3/4 (75% false-fire) | **6/8 (75%)** |
 | **TypeSafe Jev (`jev-latest` — Initial Criteria `a8dacd4`, Mac CLI Check)** | `POST /v1/systemone` (Mac CLI pre-phone check, warm Wi-Fi) | Choice only + confidence | ~188 tok (`582–632` API input tok) | N/A *(non-streaming)* | **0.31s (`307ms`)** | **0.31s (`310ms`)** | **11/12 (92%)** | **0/4 (0% false-fire)** | 7/8 (88%) |
 | **TypeSafe Jev (`jev-latest` — Initial Criteria `a8dacd4`, On-Device Rerun)** | `POST /v1/systemone` (On-Device `CPH2499`, warm Wi-Fi) | Choice only + confidence | ~188 tok (`582–632` API input tok) | N/A *(non-streaming)* | **0.32s (`319ms`)** | **0.37s (`369ms`)** | **10/12 (83%)** | **0/4 (0% false-fire)** | 6/8 (75%) |
 | **TypeSafe Jev (`jev-latest` — Refined Criteria `c4bf350`, On-Device)** | `POST /v1/systemone` (On-Device `CPH2499`, warm Wi-Fi) | Choice only + confidence | ~236 tok (`622–672` API input tok) | N/A *(non-streaming)* | **0.31s (`311ms`)** | **0.36s (`362ms`)** | **12/12 (100%)** | **0/4 (0% false-fire)** | **8/8 (100%)** |
@@ -73,8 +77,11 @@ Note: Token counts below are character-based estimates (`(chars / 4).ceil()` fro
 
 | Model / Engine | Mode / Endpoint | Held-Out p50 TTFT | Held-Out p50 Total | Held-Out p90 Total | Unambiguous Held-Out Accuracy (5) | Total Held-Out Accuracy (6, Theft-First Tie-Break) | Held-Out False-Fires (2) |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **Deterministic Dart Rule ([`WatchRouter`](../../lib/slow_loop/watch_router.dart))** | `evaluateScriptedWatchTurn` (On-Device `Stopwatch`) | N/A | **`11–14 µs`** | **`14–19 µs`** | **5/5 (100%)** | **6/6 (100%)** *(code checks `hasTheft` first)* | **0/2 (0%)** |
+| **Deterministic Dart Rule ([`WatchRouter`](../../lib/slow_loop/watch_router.dart))** | `evaluateScriptedWatchTurn` (On-Device `Stopwatch`) | N/A | **`8–14 µs`** | **`11–19 µs`** | **5/5 (100%)** | **6/6 (100%)** *(code checks `hasTheft` first)* | **0/2 (0%)** |
+| **Normal Gemma (Model A, `2.40 GiB` On-Device)** | `PromptMode.shortChoice` (`~47 tok`, Choice-Only) | 0.96s (`957ms`) | 1.13s (`1,130ms`) | 1.24s (`1,240ms`) | **3/5 (60%)** | **3/6 (50%)** | **0/2 (0%)** |
 | **Normal Gemma (Model A, `2.40 GiB` On-Device)** | `PromptMode.criteria` (Frozen `c4bf350` Rules) | 1.07s (`1,065ms`) | 1.27s (`1,274ms`) | 1.44s (`1,438ms`) | **3/5 (60%)** | **3/6 (50%)** | **0/2 (0%)** |
+| **Single-Task Tuned (Model D, `bf16` Colab L4 Pre-Export)** | `PromptMode.shortChoice` (`~47 tok`, Choice-Only) | — | **0.55s (`551ms` mean)** | **0.60s (`602ms` max)** | **5/5 (100%)** | **6/6 (100%)** | **0/2 (0%)** |
+| **Single-Task Tuned (Model D, `2.56 GiB` `int4` On-Device)** | `PromptMode.shortChoice` (`~47 tok`, PTQ `gemma4_mixed48`) | **0.51s (`512ms`)** | **0.76s (`759ms`)** | **0.78s (`779ms`)** | **4/5 (80%)** | **4/6 (67%)** *(picked `send_email` on dual tie)* | 1/2 (50%) |
 | **TypeSafe Jev (`jev-latest` Cloud API)** | `POST /v1/systemone` (Frozen `c4bf350` Rules, warm Wi-Fi) | N/A | **0.32–0.33s (`322–330ms`)** | **0.33–0.40s (`333–401ms`)** | **5/5 (100%)** | **5/6–6/6 (83–100%)** *(flips at `conf=0.16–0.27` on dual tie)* | **0/2 (0%)** |
 
 ### Per-Fixture Breakdown: Main 12 (Both `a8dacd4` Runs + `c4bf350`) + Held-Out 6 on `CPH2499`
@@ -117,18 +124,23 @@ Note: Token counts below are character-based estimates (`(chars / 4).ceil()` fro
 5. **Cloud Decision API Comparison (`TypeSafe Jev`) — Initial (`10/12–11/12`), Refined (`12/12`), and Held-Out (`5/5` Unambiguous, `5/6–6/6` Total)**:
    - Jev scored `11/12 (92%)` on our initial Mac CLI check (`a8dacd4`, `307 ms` p50, missing `forgot_glasses_and_book`) and `10/12 (83%)` on our on-device `CPH2499` rerun of `a8dacd4` (`319 ms` p50, `0/4` false-fires, missing `forgot_glasses_and_book` at `conf=0.07` and `forgot_umbrella_by_door` at `conf=0.13`), and reached `12/12 (100%)` (`311–314 ms` warm Wi-Fi p50) after we refined the criteria in `c4bf350`.
    - On the unseen held-out suite (using the frozen `c4bf350` criteria without modification), Jev scored **`5/5 (100%)` on the 5 unambiguous fixtures** (`322–330 ms` p50) and split near-evenly (`conf=0.16–0.27`, picking `send_email` on Run 1, `send_sms` on Run 2, and `none` on Run 3) on `heldout_theft_bottle_after_phone_returned`, where one watched item (`cell phone`) remained on the table when the person left while a second watched item (`bottle`) was stolen—satisfying both `send_sms` and `send_email` criteria simultaneously because the criteria text lacks a priority tie-breaker.
+6. **Airbnb GLOWC-Style Single-Task Choice Fine-Tune (`Model D`) — `18/18 (100%)` in `bf16`, `0.75s` Sub-Second Latency & PTQ Shift in `int4` on `CPH2499`**:
+   - Training solely on 2,400 `1:1:1` balanced choice-only rows (`{"action":"send_sms"}`, `{"action":"send_email"}`, `{"action":"none"}`, zero narrator rows, zero prose generation, `<|turn>model\n` assistant-only loss mask) hit **`12/12 (100%)` Main + `6/6 (100%)` Held-Out in `bf16`** on Colab L4 before mobile quantization.
+   - Exported to `int4` (`gemma4_mixed48`, `2.56 GiB` LiteRT-LM `1.7.0`) and run on `CPH2499`, Model D cut TTFT by `49%` (`979 ms → 500 ms`, down to `264–287 ms` on short logs) and cut total latency by `36%` at p50 (`1,177 ms → 749 ms`, min `506 ms`) and `43%` at p90 (`1,366 ms → 774 ms`) by skipping Gemma 4's empty `<|channel>thought\n<channel|>` pre-amble—matching or beating a cold HTTPS round-trip to Jev (`498–1,208 ms` with DNS + TLS) while staying ~`2.4×` behind warm keep-alive Jev (`311 ms`).
+   - Post-Training Quantization (`bf16 → int4` without QAT) kept **`4/5 (80%)` unambiguous Held-Out accuracy (`4/6` total)** and tripled Main 12 positive recall (`2/8 → 6/8 = 75%`), while `int4` weight rounding nudged tight `"person left"` sequences toward `send_email` (`7/12 = 58%` Main 12 overall). Running the 5-turn Narrator suite on Model D yielded `0/5` `brief` JSON, confirming strict single-task specialization.
 
 ---
 
 ## 5. Reproducing the Fine-Tuning & `int4` Export Pipeline
 
 ```bash
-# 1. Generate closed-vocabulary dataset (800 train / 200 eval rows, 1:1:1 watch balance)
-python3 tools/finetune/generate_dataset.py --train-count 800 --eval-count 200 --teacher rule_distill
+# Single-task choice classifier (Model D — Airbnb GLOWC style, 2,400 balanced rows)
+python3 tools/finetune/generate_dataset.py --task-mode watch_choice --train-count 2400 --eval-count 300
+python3 tools/finetune/train_lora.py --train-jsonl tools/finetune/data/train_watch_choice.jsonl --eval-jsonl tools/finetune/data/eval_watch_choice.jsonl --epochs 1 --batch-size 8 --grad-accum 2 --output-merged-dir /tmp/gemma4_e2b_single_merged
+./tools/finetune/export_litertlm.sh single /tmp/gemma4_e2b_single_merged
 
-# 2. Train LoRA adapter (assistant-only loss mask) and merge to fp16/bf16
+# Multi-task narrator + watch prose model (Model C)
+python3 tools/finetune/generate_dataset.py --task-mode multitask --train-count 800 --eval-count 200 --teacher rule_distill
 python3 tools/finetune/train_lora.py --epochs 3 --output-merged-dir /tmp/gemma4_e2b_merged
-
-# 3. Export Model C (LoRA-tuned) using gemma4_mixed48 (int4, ~2.54 GiB)
 ./tools/finetune/export_litertlm.sh tuned /tmp/gemma4_e2b_merged
 ```
